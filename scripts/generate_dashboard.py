@@ -13,16 +13,70 @@ Strictly adheres to DESIGN.md specifications:
 
 import argparse
 import base64
+import html
 import json
 import logging
 import math
 import os
 import sys
 
-from validate_structure import _open_coordinate_file, validate_structure
+try:
+    from .validate_structure import CIF_STOP_PREFIXES, _open_coordinate_file, validate_structure
+except ImportError:
+    from validate_structure import CIF_STOP_PREFIXES, _open_coordinate_file, validate_structure
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("generate_dashboard")
+
+
+def _safe_json_for_script(obj) -> str:
+    """Serializes JSON safely for embedding inside HTML <script> tags."""
+    return (
+        json.dumps(obj, separators=(",", ":"))
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _to_repo_relative_path(path_str: str) -> str:
+    """Returns a CWD-relative path only when strictly inside CWD; avoids prefix collisions."""
+    expanded = os.path.abspath(os.path.expanduser(path_str))
+    cwd = os.path.abspath(os.getcwd())
+    try:
+        if os.path.commonpath([expanded, cwd]) == cwd:
+            return os.path.relpath(expanded, cwd)
+    except ValueError:
+        pass
+    return expanded
+
+
+def _to_safe_display_path(path_str: str) -> str:
+    """Returns CWD-relative path when inside CWD, otherwise basename to avoid leaking host paths."""
+    expanded = os.path.abspath(os.path.expanduser(path_str))
+    cwd = os.path.abspath(os.getcwd())
+    try:
+        if os.path.commonpath([expanded, cwd]) == cwd:
+            return os.path.relpath(expanded, cwd)
+    except ValueError:
+        pass
+    return os.path.basename(expanded)
+
+
+def _parse_optional_float(value, name: str):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"Metric '{name}' must be numeric, got boolean.")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Metric '{name}' must be numeric, got {value!r}.") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"Metric '{name}' must be finite, got {value!r}.")
+    return parsed
 
 
 def parse_atoms_from_file(structure_path: str) -> list:
@@ -34,7 +88,7 @@ def parse_atoms_from_file(structure_path: str) -> list:
     sheets = []
 
     expanded_path = os.path.expanduser(structure_path)
-    clean_path = expanded_path[:-3] if expanded_path.endswith(".gz") else expanded_path
+    clean_path = expanded_path[:-3] if expanded_path.lower().endswith(".gz") else expanded_path
     ext = os.path.splitext(clean_path)[1].lower()
     is_cif = ext in {".cif", ".mmcif"}
 
@@ -94,6 +148,8 @@ def parse_atoms_from_file(structure_path: str) -> list:
     else:
         in_loop = False
         headers = []
+        first_model = None
+        seen_data_row = False
         with _open_coordinate_file(structure_path) as f:
             for line in f:
                 stripped = line.strip()
@@ -102,15 +158,34 @@ def parse_atoms_from_file(structure_path: str) -> list:
                 if stripped == "loop_":
                     in_loop = False
                     headers = []
+                    seen_data_row = False
                     continue
                 if stripped.startswith("_atom_site."):
+                    if seen_data_row:
+                        headers = []
+                        seen_data_row = False
                     in_loop = True
                     headers.append(stripped)
                     continue
-                if in_loop and not stripped.startswith("_") and not stripped.startswith("#"):
+                if in_loop and (
+                    stripped.startswith(CIF_STOP_PREFIXES)
+                    or (stripped.startswith("_") and not stripped.startswith("_atom_site."))
+                ):
+                    in_loop = False
+                    headers = []
+                    seen_data_row = False
+                    continue
+                if in_loop and headers:
                     tokens = stripped.split()
-                    if len(tokens) >= len(headers) and len(headers) > 0:
+                    if len(tokens) >= len(headers):
+                        seen_data_row = True
                         row = dict(zip(headers, tokens))
+                        model_val = row.get("_atom_site.pdbx_PDB_model_num", "")
+                        if model_val not in {"", ".", "?"}:
+                            if first_model is None:
+                                first_model = model_val
+                            elif model_val != first_model:
+                                continue
                         try:
                             grp = row.get("_atom_site.group_PDB", "ATOM")
                             serial = int(row.get("_atom_site.id", len(atoms) + 1))
@@ -122,7 +197,8 @@ def parse_atoms_from_file(structure_path: str) -> list:
                             x = float(row.get("_atom_site.Cartn_x", 0.0))
                             y = float(row.get("_atom_site.Cartn_y", 0.0))
                             z = float(row.get("_atom_site.Cartn_z", 0.0))
-                            b = float(row.get("_atom_site.B_iso_or_equiv", 0.0))
+                            b_raw = row.get("_atom_site.B_iso_or_equiv", "0.0")
+                            b = 0.0 if b_raw in {"?", ".", ""} else float(b_raw)
                             elem = row.get("_atom_site.type_symbol", name[:1])
                             atoms.append({
                                 "serial": serial,
@@ -154,8 +230,6 @@ def parse_atoms_from_file(structure_path: str) -> list:
                 if a["chain"] == c_id and s_r <= a["resi"] <= e_r:
                     ss_val = "SHEET"
                     break
-        if ss_val == "LOOP" and not helices and not sheets:
-            ss_val = "HELIX" if a["resi"] <= 12 else "SHEET"
         a["ss"] = ss_val
 
     return atoms
@@ -252,70 +326,78 @@ def compute_structural_geometry(atoms: list) -> dict:
     }
 
 
-def read_coordinate_snippet(structure_path: str, max_lines: int = 5000) -> str:
+def _read_coordinate_snippet_with_status(structure_path: str, max_lines: int = 5000) -> tuple[str, bool]:
     """
-    Reads the coordinate file text to embed in the dashboard for 3Dmol.js and client-side parsing.
+    Reads coordinate text to embed in the dashboard and reports whether truncation occurred.
     """
     lines = []
+    truncated = False
     with _open_coordinate_file(structure_path) as f:
         for i, line in enumerate(f):
             if i >= max_lines:
+                truncated = True
                 break
             lines.append(line.rstrip() + "\n")
-    return "".join(lines).strip()
+    return "".join(lines).strip(), truncated
+
+
+def read_coordinate_snippet(structure_path: str, max_lines: int = 5000) -> str:
+    """
+    Reads the coordinate file text to embed in the dashboard for client-side parsing.
+    """
+    snippet, _ = _read_coordinate_snippet_with_status(structure_path, max_lines=max_lines)
+    return snippet
 
 
 def get_base64_image(image_path: str) -> str:
     """
     Encodes PNG image as Base64 Data URI.
     """
-    if image_path and os.path.exists(image_path):
-        with open(image_path, "rb") as f:
+    if image_path and os.path.isfile(os.path.expanduser(image_path)):
+        with open(os.path.expanduser(image_path), "rb") as f:
             encoded = base64.b64encode(f.read()).decode("utf-8")
             return f"data:image/png;base64,{encoded}"
     return ""
 
 
-def collect_session_datasets(primary_path: str, primary_recipe: str) -> dict:
+def collect_session_datasets(
+    primary_path: str,
+    primary_recipe: str,
+    val_data: dict = None,
+    b_dist: dict = None,
+    geom: dict = None,
+    truncated: bool = False,
+) -> dict:
     """
-    Collects the primary structure and key sibling coordinate structures in assets/
-    so the user can interactively inspect and compare real session datasets.
+    Builds session dataset metadata strictly from the active user structure
+    without auto-injecting synthetic repository fixtures or absolute host paths.
     """
-    datasets = {}
-    primary_abs = os.path.abspath(primary_path)
-    primary_name = os.path.basename(primary_path)
-
-    candidate_paths = [primary_path]
-    assets_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
-    if os.path.isdir(assets_dir):
-        for fname in ["synthetic_ligand_pocket.pdb", "synthetic_complex.cif"]:
-            fpath = os.path.join(assets_dir, fname)
-            if os.path.exists(fpath) and os.path.abspath(fpath) != primary_abs:
-                candidate_paths.append(fpath)
-
-    for cpath in candidate_paths:
-        if not os.path.exists(cpath):
-            continue
-        bname = os.path.basename(cpath)
-        try:
-            vdata = validate_structure(cpath)
-            bdist = calculate_bfactor_distribution(cpath)
-            atoms = parse_atoms_from_file(cpath)
+    bname = os.path.basename(primary_path)
+    safe_path = _to_safe_display_path(primary_path)
+    if val_data is None:
+        val_data = validate_structure(primary_path)
+    if b_dist is None or geom is None:
+        atoms = parse_atoms_from_file(primary_path)
+        if b_dist is None:
+            b_dist = calculate_bfactor_distribution(primary_path)
+        if geom is None:
             geom = compute_structural_geometry(atoms)
-            raw_text = "" if bname == primary_name else read_coordinate_snippet(cpath)
-            datasets[bname] = {
-                "filename": bname,
-                "path": cpath,
-                "recipe": primary_recipe if bname == primary_name else "structural_inspection",
-                "validation": vdata,
-                "bfactor": bdist,
-                "geometry": geom,
-                "raw": raw_text,
-            }
-        except Exception as exc:
-            logger.warning(f"Skipping supplementary structure {cpath}: {exc}")
 
-    return datasets
+    sanitized_val = dict(val_data)
+    sanitized_val["file_path"] = safe_path
+
+    return {
+        bname: {
+            "filename": bname,
+            "path": safe_path,
+            "recipe": primary_recipe,
+            "validation": sanitized_val,
+            "bfactor": b_dist,
+            "geometry": geom,
+            "truncated": truncated,
+            "raw": "",
+        }
+    }
 
 
 def build_dashboard_html(
@@ -325,20 +407,43 @@ def build_dashboard_html(
     recipe: str,
     extra_metrics: dict = None,
 ) -> str:
+    if extra_metrics is not None and not isinstance(extra_metrics, dict):
+        raise ValueError("extra_metrics must be a JSON object (dict) or None.")
+
     val_data = validate_structure(structure_path)
-    b_dist = calculate_bfactor_distribution(structure_path)
     atoms = parse_atoms_from_file(structure_path)
+    b_dist = calculate_bfactor_distribution(structure_path)
     geom = compute_structural_geometry(atoms)
-    coord_content = read_coordinate_snippet(structure_path)
+    coord_content, was_truncated = _read_coordinate_snippet_with_status(structure_path)
     b64_png = get_base64_image(png_path)
     filename = os.path.basename(structure_path)
+    safe_display_path = _to_safe_display_path(structure_path)
+    safe_pse_display = _to_safe_display_path(pse_path) if pse_path else ""
 
     metrics = extra_metrics or {}
-    rmsd_val = metrics.get("rmsd")
-    distance_val = metrics.get("distance")
+    rmsd_val = _parse_optional_float(metrics.get("rmsd"), "rmsd")
+    distance_val = _parse_optional_float(metrics.get("distance"), "distance")
 
-    datasets = collect_session_datasets(structure_path, recipe)
-    datasets_json = json.dumps(datasets, separators=(",", ":"))
+    datasets = collect_session_datasets(
+        structure_path,
+        recipe,
+        val_data=val_data,
+        b_dist=b_dist,
+        geom=geom,
+        truncated=was_truncated,
+    )
+    datasets_json = _safe_json_for_script(datasets)
+    coords_json = _safe_json_for_script(coord_content)
+    filename_js = _safe_json_for_script(filename)
+    recipe_js = _safe_json_for_script(recipe)
+    path_js = _safe_json_for_script(safe_display_path)
+
+    esc_filename = html.escape(filename, quote=True)
+    esc_recipe = html.escape(str(recipe), quote=True)
+    esc_format = html.escape(str(val_data["format"]), quote=True)
+    esc_chains = html.escape(", ".join(val_data["chains"]), quote=True)
+    esc_ligands = html.escape(", ".join(val_data["detected_ligands"]), quote=True) if val_data["detected_ligands"] else "None"
+    esc_pse = html.escape(safe_pse_display, quote=True)
 
     if b_dist["very_low"] > 0:
         anomaly_banner_html = (
@@ -351,13 +456,23 @@ def build_dashboard_html(
             '<span class="critical-indicator hidden" id="criticalIndicator"></span>'
         )
 
+    truncation_banner_html = (
+        '<span class="critical-indicator" id="truncationIndicator">'
+        'Preview truncated to first 5,000 coordinate lines'
+        '</span>'
+        if was_truncated
+        else ""
+    )
+
     dataset_options_html = "\n".join(
-        f'<option value="{name}" {"selected" if name == filename else ""}>{name} ({ds["validation"]["format"]} · {ds["validation"]["total_atoms"]} atoms)</option>'
+        f'<option value="{html.escape(name, quote=True)}" {"selected" if name == filename else ""}>'
+        f'{html.escape(name, quote=True)} ({html.escape(str(ds["validation"]["format"]), quote=True)} · {ds["validation"]["total_atoms"]} atoms)</option>'
         for name, ds in datasets.items()
     )
 
-    raytrace_hidden_ref_html = (
-        f'<img id="raytraceStaticImg" src="{b64_png}" alt="Ray-Traced Reference" style="display:none;">'
+    raytrace_static_ref_html = (
+        f'<img id="raytraceStaticImg" src="{b64_png}" alt="PyMOL Ray-Traced Render" '
+        f'style="display:none; position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:var(--bg-surface);">'
         if b64_png
         else ""
     )
@@ -367,8 +482,8 @@ def build_dashboard_html(
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="Macromolecular Structural Evaluation Dashboard for {filename}">
-  <title>Structural Evaluation Dashboard — {filename}</title>
+  <meta name="description" content="Macromolecular Structural Evaluation Dashboard for {esc_filename}">
+  <title>Structural Evaluation Dashboard — {esc_filename}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -1005,11 +1120,12 @@ def build_dashboard_html(
   <header class="top-bar">
     <div class="title-group">
       <div class="title-row">
-        <h1 id="headerFilename">{filename}</h1>
+        <h1 id="headerFilename">{esc_filename}</h1>
         {anomaly_banner_html}
+        {truncation_banner_html}
       </div>
       <div class="subtitle-meta" id="headerMeta">
-        Format: {val_data['format']} · Recipe: {recipe} · {val_data['total_atoms']} Atoms · Chain {', '.join(val_data['chains'])}
+        Format: {esc_format} · Recipe: {esc_recipe} · {val_data['total_atoms']} Atoms · Chain {esc_chains}
       </div>
     </div>
 
@@ -1037,7 +1153,7 @@ def build_dashboard_html(
     <div class="kpi-cell">
       <div class="kpi-label">Polypeptide Chains</div>
       <div class="kpi-value" id="kpiChainCount">{len(val_data['chains'])}</div>
-      <div class="kpi-sub" id="kpiChainList">Chains: {', '.join(val_data['chains'])}</div>
+      <div class="kpi-sub" id="kpiChainList">Chains: {esc_chains}</div>
     </div>
     <div class="kpi-cell">
       <div class="kpi-label">Residue Count</div>
@@ -1052,7 +1168,7 @@ def build_dashboard_html(
     <div class="kpi-cell">
       <div class="kpi-label">Detected Ligands</div>
       <div class="kpi-value" id="kpiLigandCount">{len(val_data['detected_ligands'])}</div>
-      <div class="kpi-sub" id="kpiLigandNames">{', '.join(val_data['detected_ligands']) if val_data['detected_ligands'] else 'None'} · Models: {val_data['model_count']}</div>
+      <div class="kpi-sub" id="kpiLigandNames">{esc_ligands} · Models: {val_data['model_count']}</div>
     </div>
   </section>
 
@@ -1106,7 +1222,7 @@ def build_dashboard_html(
           <div class="viewport-hud" id="raytraceHud">
             Ray-Traced 3D Shader · Drag: Rotate 3D · Scroll: Zoom · Reset View: Original Size &amp; Position
           </div>
-          {raytrace_hidden_ref_html}
+          {raytrace_static_ref_html}
         </div>
       </div>
 
@@ -1210,11 +1326,11 @@ def build_dashboard_html(
             </tr>
             <tr>
               <td>Applied Recipe</td>
-              <td class="text-right" id="paramRecipe">{recipe}</td>
+              <td class="text-right" id="paramRecipe">{esc_recipe}</td>
             </tr>
             <tr>
               <td>Coordinate Format</td>
-              <td class="text-right" id="paramFormat">{val_data['format']}{' (.gz)' if val_data['is_compressed'] else ''}</td>
+              <td class="text-right" id="paramFormat">{esc_format}{' (.gz)' if val_data['is_compressed'] else ''}</td>
             </tr>
             <tr>
               <td>Intramolecular C&alpha; Contacts (&lt;8&Aring;)</td>
@@ -1224,6 +1340,7 @@ def build_dashboard_html(
               <td>CONECT Valence Records</td>
               <td class="text-right" id="paramConect">{'Present' if val_data['has_conect'] else 'None'}</td>
             </tr>
+            {f'<tr><td>PyMOL Session</td><td class="text-right" id="paramPse">{esc_pse}</td></tr>' if esc_pse else ''}
             {f'<tr><td>Superposition RMSD</td><td class="text-right">{rmsd_val:.3f} &Aring;</td></tr>' if rmsd_val is not None else ''}
             {f'<tr><td>Interatomic Distance</td><td class="text-right">{distance_val:.3f} &Aring;</td></tr>' if distance_val is not None else ''}
           </tbody>
@@ -1318,15 +1435,11 @@ def build_dashboard_html(
   </section>
 </div>
 
-<!-- Embedded Raw Structure Coordinates for 3Dmol.js -->
-<script type="text/plain" id="structure-coords">
-{coord_content}
-</script>
+<!-- Embedded Raw Structure Coordinates (JSON-escaped for XSS safety) -->
+<script type="application/json" id="structure-coords">{coords_json}</script>
 
 <!-- Embedded Session Datasets -->
-<script type="application/json" id="session-datasets">
-{datasets_json}
-</script>
+<script type="application/json" id="session-datasets">{datasets_json}</script>
 
 <script>
   const PALETTE = {{
@@ -1345,17 +1458,18 @@ def build_dashboard_html(
     PALETTE.rose
   ];
 
+  const DEFAULT_RECIPE = {recipe_js};
+  const DEFAULT_STRUCTURE_PATH = {path_js};
   const SESSION_DATASETS = JSON.parse(document.getElementById('session-datasets').textContent);
-  let activeDatasetKey = '{filename}';
+  let activeDatasetKey = {filename_js};
   if (SESSION_DATASETS[activeDatasetKey] && !SESSION_DATASETS[activeDatasetKey].raw) {{
-    SESSION_DATASETS[activeDatasetKey].raw = document.getElementById('structure-coords').textContent.trim();
+    SESSION_DATASETS[activeDatasetKey].raw = JSON.parse(document.getElementById('structure-coords').textContent).trim();
   }}
   let currentStyle = 'cartoon';
   let currentScheme = 'plddt';
   let activeViewTab = 'network';
   let selectedResidueKey = null;
   let confidenceFilterTier = null;
-  let viewer3Dmol = null;
   let networkEngine = null;
   let surfaceEngine = null;
   let raytraceEngine = null;
@@ -1416,24 +1530,47 @@ def build_dashboard_html(
     }} else {{
       let inLoop = false;
       let headers = [];
+      let firstModel = null;
+      let seenDataRow = false;
       for (const rawLine of lines) {{
         const s = rawLine.trim();
         if (!s) continue;
         if (s === 'loop_') {{
           inLoop = false;
           headers = [];
+          seenDataRow = false;
           continue;
         }}
         if (s.startsWith('_atom_site.')) {{
+          if (seenDataRow) {{
+            headers = [];
+            seenDataRow = false;
+          }}
           inLoop = true;
           headers.push(s);
           continue;
         }}
-        if (inLoop && !s.startsWith('_') && !s.startsWith('#')) {{
+        if (inLoop && (
+          s.startsWith('#') || s.startsWith('data_') || s.startsWith('save_') ||
+          s.startsWith('global_') || s.startsWith('stop_') || s.startsWith(';') ||
+          (s.startsWith('_') && !s.startsWith('_atom_site.'))
+        )) {{
+          inLoop = false;
+          headers = [];
+          seenDataRow = false;
+          continue;
+        }}
+        if (inLoop && headers.length > 0) {{
           const tokens = s.split(/\\s+/);
-          if (tokens.length >= headers.length && headers.length > 0) {{
+          if (tokens.length >= headers.length) {{
+            seenDataRow = true;
             const row = {{}};
             headers.forEach((h, idx) => {{ row[h] = tokens[idx]; }});
+            const modelVal = row['_atom_site.pdbx_PDB_model_num'] || '';
+            if (modelVal && modelVal !== '.' && modelVal !== '?') {{
+              if (firstModel === null) firstModel = modelVal;
+              else if (modelVal !== firstModel) continue;
+            }}
             const group = row['_atom_site.group_PDB'] || 'ATOM';
             const serial = parseInt(row['_atom_site.id'], 10) || (atoms.length + 1);
             const name = row['_atom_site.auth_atom_id'] || row['_atom_site.label_atom_id'] || 'CA';
@@ -1443,7 +1580,8 @@ def build_dashboard_html(
             const x = parseFloat(row['_atom_site.Cartn_x']) || 0;
             const y = parseFloat(row['_atom_site.Cartn_y']) || 0;
             const z = parseFloat(row['_atom_site.Cartn_z']) || 0;
-            const b = parseFloat(row['_atom_site.B_iso_or_equiv']) || 0;
+            const bRaw = row['_atom_site.B_iso_or_equiv'];
+            const b = (!bRaw || bRaw === '?' || bRaw === '.') ? 0 : (parseFloat(bRaw) || 0);
             const elem = row['_atom_site.type_symbol'] || name.charAt(0);
             atoms.push({{ serial, group, name, resn, chain, resi, x, y, z, b, elem }});
           }}
@@ -1470,9 +1608,6 @@ def build_dashboard_html(
             break;
           }}
         }}
-      }}
-      if (ssVal === 'LOOP' && !helices.length && !sheets.length) {{
-        ssVal = a.resi <= 12 ? 'HELIX' : 'SHEET';
       }}
       a.ss = ssVal;
     }}
@@ -2707,23 +2842,36 @@ def build_dashboard_html(
       else if (r.meanB >= 70) bColor = PALETTE.teal;
       else if (r.meanB >= 50) bColor = PALETTE.amber;
 
-      /* Only show status indicator if residue is in a critical low-confidence state (<50) */
-      const statusCell = r.meanB < 50
-        ? `<span style="color: ${{PALETTE.rose}}; font-weight: 600;">Critical (&lt;50)</span>`
-        : `<span style="color: var(--text-secondary);">—</span>`;
+      const makeCell = (text, className, styleObj) => {{
+        const td = document.createElement('td');
+        if (className) td.className = className;
+        if (styleObj) Object.assign(td.style, styleObj);
+        td.textContent = text;
+        return td;
+      }};
 
-      tr.innerHTML = `
-        <td>${{r.resn}} ${{r.resi}}</td>
-        <td>${{r.chain}}</td>
-        <td>${{r.ss}}</td>
-        <td class="text-right">${{r.atoms.length}}</td>
-        <td class="text-right">${{r.x.toFixed(2)}}</td>
-        <td class="text-right">${{r.y.toFixed(2)}}</td>
-        <td class="text-right">${{r.z.toFixed(2)}}</td>
-        <td class="text-right" style="color: ${{bColor}}; font-weight: 600;">${{r.meanB.toFixed(1)}}</td>
-        <td class="text-right">${{r.contacts}}</td>
-        <td>${{statusCell}}</td>
-      `;
+      tr.appendChild(makeCell(`${{r.resn}} ${{r.resi}}`));
+      tr.appendChild(makeCell(String(r.chain)));
+      tr.appendChild(makeCell(String(r.ss)));
+      tr.appendChild(makeCell(String(r.atoms.length), 'text-right'));
+      tr.appendChild(makeCell(r.x.toFixed(2), 'text-right'));
+      tr.appendChild(makeCell(r.y.toFixed(2), 'text-right'));
+      tr.appendChild(makeCell(r.z.toFixed(2), 'text-right'));
+      tr.appendChild(makeCell(r.meanB.toFixed(1), 'text-right', {{ color: bColor, fontWeight: '600' }}));
+      tr.appendChild(makeCell(String(r.contacts), 'text-right'));
+
+      const statusTd = document.createElement('td');
+      const statusSpan = document.createElement('span');
+      if (r.meanB < 50) {{
+        statusSpan.style.color = PALETTE.rose;
+        statusSpan.style.fontWeight = '600';
+        statusSpan.textContent = 'Critical (<50)';
+      }} else {{
+        statusSpan.style.color = 'var(--text-secondary)';
+        statusSpan.textContent = '—';
+      }}
+      statusTd.appendChild(statusSpan);
+      tr.appendChild(statusTd);
       tbody.appendChild(tr);
     }}
   }}
@@ -2883,6 +3031,7 @@ def build_dashboard_html(
 
       const maxEdge = this.residues.length < 10 ? 4.2 : 7.8;
       const m = hullNodes.length;
+      facetLoop:
       for (let i = 0; i < m; i++) {{
         for (let j = i + 1; j < m; j++) {{
           const dij = Math.hypot(
@@ -2903,8 +3052,9 @@ def build_dashboard_html(
               hullNodes[j].y - hullNodes[k].y,
               hullNodes[j].z - hullNodes[k].z
             );
-            if (djk <= maxEdge && this.surfaceFacets.length < 120) {{
+            if (djk <= maxEdge) {{
               this.surfaceFacets.push([hullNodes[i], hullNodes[j], hullNodes[k]]);
+              if (this.surfaceFacets.length >= 120) break facetLoop;
             }}
           }}
         }}
@@ -3358,14 +3508,14 @@ def build_dashboard_html(
     document.getElementById('kpiChainCount').textContent = val.chains.length;
     document.getElementById('kpiChainList').textContent = `Chains: ${{val.chains.join(', ')}}`;
     document.getElementById('kpiResidueCount').textContent = val.unique_residues;
-    document.getElementById('kpiMeanB').innerHTML = `Mean B-Factor: ${{b.mean_b}} &Aring;&sup2;`;
-    document.getElementById('kpiRg').innerHTML = `${{geom.rg}} &Aring;`;
-    document.getElementById('kpiSpan').innerHTML = `C&alpha; Span: ${{geom.span}} &Aring;`;
+    document.getElementById('kpiMeanB').textContent = `Mean B-Factor: ${{b.mean_b}} Å²`;
+    document.getElementById('kpiRg').textContent = `${{geom.rg}} Å`;
+    document.getElementById('kpiSpan').textContent = `Cα Span: ${{geom.span}} Å`;
     document.getElementById('kpiLigandCount').textContent = val.detected_ligands.length;
     document.getElementById('kpiLigandNames').textContent =
       `${{val.detected_ligands.length ? val.detected_ligands.join(', ') : 'None'}} · Models: ${{val.model_count}}`;
 
-    document.getElementById('plddtRangeMeta').innerHTML = `Range: ${{b.min_b}} – ${{b.max_b}} &Aring;&sup2;`;
+    document.getElementById('plddtRangeMeta').textContent = `Range: ${{b.min_b}} – ${{b.max_b}} Å²`;
     document.getElementById('plddtStatVh').textContent = `${{b.very_high_pct}}% (${{b.very_high}} atoms)`;
     document.getElementById('plddtBarVh').style.width = `${{b.very_high_pct}}%`;
     document.getElementById('plddtStatConf').textContent = `${{b.confident_pct}}% (${{b.confident}} atoms)`;
@@ -3380,7 +3530,7 @@ def build_dashboard_html(
     document.getElementById('paramContacts').textContent = `${{geom.contacts}} pairs`;
     document.getElementById('paramConect').textContent = val.has_conect ? 'Present' : 'None';
 
-    document.getElementById('structure-coords').textContent = ds.raw;
+    document.getElementById('structure-coords').textContent = JSON.stringify(ds.raw);
 
     if (!networkEngine) {{
       networkEngine = new RelationshipNodeMapEngine(
@@ -3467,19 +3617,27 @@ def build_dashboard_html(
       }});
     }} else {{
       document.getElementById('viewRaytrace').classList.add('active');
-      if (subtitleEl) subtitleEl.textContent = 'Interactive 3D ray-traced structural rendering (PyMOL ray_trace_mode = 1)';
-      const ds = SESSION_DATASETS[activeDatasetKey];
-      if (ds && !raytraceEngine) renderRaytraceCanvas(ds.atoms, ds.residues);
-      if (raytraceEngine) {{
-        raytraceEngine.resize();
-        raytraceEngine.render();
-      }}
-      requestAnimationFrame(() => {{
+      const staticImg = document.getElementById('raytraceStaticImg');
+      const rayCanvas = document.getElementById('raytrace-canvas');
+      if (staticImg && staticImg.getAttribute('src')) {{
+        staticImg.style.display = 'block';
+        if (rayCanvas) rayCanvas.style.display = 'none';
+        if (subtitleEl) subtitleEl.textContent = 'PyMOL high-resolution ray-traced render (embedded PNG)';
+      }} else {{
+        if (subtitleEl) subtitleEl.textContent = 'Interactive 3D ray-traced structural rendering (PyMOL ray_trace_mode = 1)';
+        const ds = SESSION_DATASETS[activeDatasetKey];
+        if (ds && !raytraceEngine) renderRaytraceCanvas(ds.atoms, ds.residues);
         if (raytraceEngine) {{
           raytraceEngine.resize();
           raytraceEngine.render();
         }}
-      }});
+        requestAnimationFrame(() => {{
+          if (raytraceEngine) {{
+            raytraceEngine.resize();
+            raytraceEngine.render();
+          }}
+        }});
+      }}
     }}
   }}
 
@@ -3561,12 +3719,15 @@ def build_dashboard_html(
 
   function downloadRenderImage() {{
     const ds = SESSION_DATASETS[activeDatasetKey];
+    const staticImg = document.getElementById('raytraceStaticImg');
     const rayCanvas = document.getElementById('raytrace-canvas');
     const surfCanvas = document.getElementById('surface-canvas');
     const netCanvas = document.getElementById('network-canvas');
     let url = '';
     if (activeViewTab === '3d' && surfCanvas) {{
       url = surfCanvas.toDataURL('image/png');
+    }} else if (activeViewTab === 'raytrace' && staticImg && staticImg.getAttribute('src')) {{
+      url = staticImg.getAttribute('src');
     }} else if (activeViewTab === 'raytrace' && rayCanvas) {{
       url = rayCanvas.toDataURL('image/png');
     }} else if (netCanvas) {{
@@ -3597,7 +3758,9 @@ def build_dashboard_html(
 
   function copyPyMolScript() {{
     const ds = SESSION_DATASETS[activeDatasetKey];
-    const cmd = `uv run scripts/pymol_runner.py --recipe ${{ds ? ds.recipe : '{recipe}'}} --structure ${{ds ? ds.path : '{structure_path}'}}`;
+    const recipeArg = ds ? ds.recipe : DEFAULT_RECIPE;
+    const pathArg = ds ? ds.path : DEFAULT_STRUCTURE_PATH;
+    const cmd = `uv run scripts/pymol_runner.py --recipe ${{recipeArg}} --structure ${{pathArg}}`;
     const btn = document.getElementById('copyCmdBtn');
     if (navigator.clipboard) {{
       navigator.clipboard.writeText(cmd).then(() => {{
@@ -3675,38 +3838,64 @@ def build_dashboard_html(
 def main():
     parser = argparse.ArgumentParser(description="Generate interactive dashboard for pymol-visualize skill.")
     parser.add_argument("--structure", required=True, help="Input coordinate structure file")
-    parser.add_argument("--png", default="", help="Path to rendered PNG")
-    parser.add_argument("--pse", default="outputs/session_monomer.pse", help="Path to saved PSE session")
+    parser.add_argument("--png", default=None, help="Optional path to rendered PNG")
+    parser.add_argument("--pse", default=None, help="Optional path to saved PSE session")
     parser.add_argument("--recipe", default="secondary_structure", help="Recipe used for visualization")
-    parser.add_argument("--metrics", help="Optional JSON file with extra metrics")
+    parser.add_argument("--metrics", default=None, help="Optional JSON file with extra metrics")
     parser.add_argument("--output", default="ui/dashboard.html", help="Path for output HTML dashboard")
     args = parser.parse_args()
 
-    extra_metrics = {}
-    if args.metrics and os.path.exists(args.metrics):
-        with open(args.metrics, "r", encoding="utf-8") as f:
-            extra_metrics = json.load(f)
+    try:
+        if not args.output or not args.output.strip():
+            raise ValueError("--output path cannot be empty.")
 
-    cwd = os.getcwd()
-    struct_p = os.path.relpath(args.structure, cwd) if os.path.abspath(args.structure).startswith(cwd) else args.structure
-    png_p = os.path.relpath(args.png, cwd) if args.png and os.path.abspath(args.png).startswith(cwd) else args.png
-    pse_p = os.path.relpath(args.pse, cwd) if args.pse and os.path.abspath(args.pse).startswith(cwd) else args.pse
+        extra_metrics = None
+        if args.metrics is not None:
+            if not args.metrics.strip():
+                raise ValueError("--metrics path cannot be empty.")
+            metrics_path = os.path.expanduser(args.metrics)
+            if not os.path.isfile(metrics_path):
+                raise FileNotFoundError(f"--metrics file not found: {args.metrics!r}")
+            with open(metrics_path, "r", encoding="utf-8") as f:
+                extra_metrics = json.load(f)
+            if not isinstance(extra_metrics, dict):
+                raise ValueError("--metrics JSON must be an object.")
 
-    html_content = build_dashboard_html(
-        structure_path=struct_p,
-        png_path=png_p if (png_p and os.path.exists(png_p)) else "",
-        pse_path=pse_p if (pse_p and os.path.exists(pse_p)) else "",
-        recipe=args.recipe,
-        extra_metrics=extra_metrics,
-    )
+        png_p = ""
+        if args.png is not None:
+            if not args.png.strip():
+                raise ValueError("--png path cannot be empty.")
+            expanded_png = os.path.expanduser(args.png)
+            if not os.path.isfile(expanded_png):
+                raise FileNotFoundError(f"--png file not found: {args.png!r}")
+            png_p = _to_repo_relative_path(expanded_png)
 
-    out_path = args.output
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(html_content)
+        pse_p = ""
+        if args.pse is not None:
+            if not args.pse.strip():
+                raise ValueError("--pse path cannot be empty.")
+            pse_p = _to_repo_relative_path(args.pse)
 
-    print(f"Dashboard successfully generated at: {out_path}")
-    sys.exit(0)
+        struct_p = _to_repo_relative_path(args.structure)
+
+        html_content = build_dashboard_html(
+            structure_path=struct_p,
+            png_path=png_p,
+            pse_path=pse_p,
+            recipe=args.recipe,
+            extra_metrics=extra_metrics,
+        )
+
+        out_path = os.path.expanduser(args.output)
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(html_content)
+
+        print(f"Dashboard successfully generated at: {out_path}")
+        sys.exit(0)
+    except Exception as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

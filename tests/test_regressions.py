@@ -1,0 +1,531 @@
+"""
+test_regressions.py
+Unit and regression tests covering security, boundary validation, recipe parity,
+mmCIF/NMR/compressed parsing, CLI fail-closed semantics, and package importability.
+"""
+
+import ast
+import gzip
+import importlib
+import json
+import os
+import re
+import subprocess
+import sys
+from unittest.mock import patch
+
+import pytest
+
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+SCRIPTS_DIR = os.path.join(ROOT_DIR, "scripts")
+ASSETS_DIR = os.path.join(ROOT_DIR, "assets")
+
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from scripts import fetch_structure, generate_dashboard, pymol_runner, validate_structure  # noqa: E402
+
+PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+
+
+def _clean_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in PROXY_ENV_KEYS}
+    env["UV_OFFLINE"] = "1"
+    if sys.platform.startswith("linux"):
+        env.setdefault("PYOPENGL_PLATFORM", "osmesa")
+    return env
+
+
+def _run_cli(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_clean_env(),
+        timeout=timeout,
+        check=False,
+    )
+
+
+# --- Finding #10: Package importability ---
+
+def test_scripts_package_imports():
+    """All modules under scripts/ must be importable as package modules."""
+    for mod_name in (
+        "scripts.validate_structure",
+        "scripts.fetch_structure",
+        "scripts.pymol_runner",
+        "scripts.generate_dashboard",
+    ):
+        mod = importlib.import_module(mod_name)
+        assert mod is not None
+
+
+# --- Finding #1: PEP 723 code injection & Windows backslash path safety ---
+
+def test_pep723_injection_and_windows_paths(tmp_path):
+    """Paths with quotes or Windows backslashes compile safely; unsafe selections fail closed."""
+    out_script = str(tmp_path / "safe_script.py")
+    params = {
+        "structure_path": r"C:\Users\new_user\test.pdb",
+        "output_png": 'x.png"; print("INJECTED_CODE_EXECUTED"); #',
+        "output_pse": r"C:\temp\out.pse",
+        "active_residues": "57+102+195",
+        "ligand_resn": "LIG",
+    }
+    pymol_runner.generate_pep723_script("secondary_structure", params, out_script)
+    with open(out_script, "r", encoding="utf-8") as f:
+        src = f.read()
+
+    # Must compile cleanly without unicodeescape SyntaxError
+    tree = ast.parse(src, filename=out_script)
+    compile(tree, out_script, "exec")
+
+    # Verify injected string was NOT parsed as a print("INJECTED_CODE_EXECUTED") call
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print":
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and "INJECTED_CODE_EXECUTED" in str(arg.value):
+                    pytest.fail("Injected print statement found in AST")
+
+    # Invalid selection tokens must be rejected before script generation
+    for bad_key, bad_val in [
+        ("active_residues", '57" + str(print("RESI_INJECTED")) + "'),
+        ("ligand_resn", 'LIG"; import os #'),
+        ("chain_a", "A; import os"),
+        ("target_aa", "XXX"),
+    ]:
+        bad_params = dict(params, **{bad_key: bad_val})
+        with pytest.raises(ValueError):
+            pymol_runner.generate_pep723_script("highlight_residues", bad_params, out_script)
+
+
+# --- Finding #2: All 16 SUPPORTED_RECIPES implemented & verified ---
+
+def test_all_16_recipes_generate_distinct_valid_scripts(tmp_path):
+    """Every recipe in SUPPORTED_RECIPES compiles cleanly, checks count_atoms, and has no generic fallback."""
+    assert len(pymol_runner.SUPPORTED_RECIPES) == 16
+    assert "batch_rendering" in pymol_runner.SUPPORTED_RECIPES
+
+    base_params = {
+        "structure_path": os.path.join(ASSETS_DIR, "synthetic_monomer.pdb"),
+        "mobile_structure": os.path.join(ASSETS_DIR, "synthetic_homolog.pdb"),
+        "output_png": str(tmp_path / "r.png"),
+        "output_pse": str(tmp_path / "r.pse"),
+        "active_residues": "1+2",
+        "ligand_resn": "LIG",
+    }
+
+    expected_markers = {
+        "secondary_structure": 'cartoon_fancy_helices',
+        "bfactor_spectrum": 'red_white_blue',
+        "alphafold_plddt": 'af_very_high',
+        "highlight_residues": 'util.cnc(active_sel)',
+        "transparent_surface": 'cmd.set("transparency", 0.35',
+        "electrostatic_surface": 'protein_vacuum_esp',
+        "multichain_palette": 'cmd.get_chains(obj_name)',
+        "bfactor_putty": 'cmd.cartoon("putty"',
+        "cavity_detection": 'surface_cavity_mode',
+        "batch_rendering": 'batch_obj_',
+        "distance_measurement": 'cmd.get_distance(',
+        "pocket_zoom": 'util.cbac(pocket_sel)',
+        "protein_ligand_contacts": 'polar_contacts',
+        "mutagenesis": 'cmd.wizard("mutagenesis")',
+        "superposition": 'cmd.cealign(',
+        "session_modify": 'cmd.load(structure_path)',
+    }
+
+    for recipe in pymol_runner.SUPPORTED_RECIPES:
+        script_path = str(tmp_path / f"{recipe}.py")
+        pymol_runner.generate_pep723_script(recipe, base_params, script_path)
+        with open(script_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        compile(src, script_path, "exec")
+        assert "cmd.count_atoms(" in src, f"Missing Invariant 4 check in {recipe}"
+        assert expected_markers[recipe] in src, f"Missing recipe logic in {recipe}"
+
+    with pytest.raises(ValueError, match="Unsupported recipe"):
+        pymol_runner.generate_pep723_script("structural_inspection", base_params, str(tmp_path / "bad.py"))
+
+
+@pytest.mark.parametrize(
+    "recipe,asset_name,extra_args",
+    [
+        ("multichain_palette", "synthetic_complex.cif", []),
+        ("transparent_surface", "synthetic_monomer.pdb", []),
+        ("electrostatic_surface", "synthetic_monomer.pdb", []),
+        ("bfactor_putty", "synthetic_monomer.pdb", []),
+        ("cavity_detection", "synthetic_monomer.pdb", []),
+        ("distance_measurement", "synthetic_monomer.pdb", ["--chain-a", "A", "--resi-a", "1", "--chain-b", "A", "--resi-b", "10"]),
+        ("pocket_zoom", "synthetic_ligand_pocket.pdb", ["--ligand-resn", "LIG"]),
+        ("protein_ligand_contacts", "synthetic_ligand_pocket.pdb", ["--ligand-resn", "LIG"]),
+        ("mutagenesis", "synthetic_monomer.pdb", ["--mutant-chain", "A", "--mutant-resi", "2", "--target-aa", "ALA"]),
+        ("superposition", "synthetic_monomer.pdb", ["--mobile-structure", os.path.join(ASSETS_DIR, "synthetic_homolog.pdb")]),
+        ("batch_rendering", "synthetic_monomer.pdb", []),
+    ],
+)
+def test_pymol_runner_executes_all_previously_stub_recipes(recipe, asset_name, extra_args, tmp_path):
+    """End-to-end execution through pymol_runner.py for previously unimplemented recipes."""
+    script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
+    out_png = str(tmp_path / f"{recipe}.png")
+    out_pse = str(tmp_path / f"{recipe}.pse")
+    cmd = [
+        sys.executable, script,
+        "--recipe", recipe,
+        "--structure", os.path.join(ASSETS_DIR, asset_name),
+        "--out-png", out_png,
+        "--out-pse", out_pse,
+        "--json",
+        *extra_args,
+    ]
+    proc = _run_cli(cmd)
+    assert proc.returncode == 0, f"recipe={recipe}\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["success"] is True
+    assert os.path.isfile(out_png) and os.path.getsize(out_png) > 0
+    assert os.path.isfile(out_pse) and os.path.getsize(out_pse) > 0
+
+
+def test_pymol_runner_session_modify_and_empty_selection_fail_closed(tmp_path):
+    """Verify session_modify runs end-to-end on a .pse file and empty highlight/pocket selections fail closed."""
+    script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
+    init_png = str(tmp_path / "init.png")
+    init_pse = str(tmp_path / "init.pse")
+    proc1 = _run_cli([
+        sys.executable, script,
+        "--recipe", "secondary_structure",
+        "--structure", os.path.join(ASSETS_DIR, "synthetic_monomer.pdb"),
+        "--out-png", init_png,
+        "--out-pse", init_pse,
+        "--json",
+    ])
+    assert proc1.returncode == 0
+
+    mod_png = str(tmp_path / "mod.png")
+    mod_pse = str(tmp_path / "mod.pse")
+    proc2 = _run_cli([
+        sys.executable, script,
+        "--recipe", "session_modify",
+        "--structure", init_pse,
+        "--out-png", mod_png,
+        "--out-pse", mod_pse,
+        "--json",
+    ])
+    assert proc2.returncode == 0, f"STDOUT: {proc2.stdout}\nSTDERR: {proc2.stderr}"
+    assert os.path.isfile(mod_png) and os.path.getsize(mod_png) > 0
+    assert os.path.isfile(mod_pse) and os.path.getsize(mod_pse) > 0
+
+    # Nonexistent residue in highlight_residues must fail closed with non-zero exit
+    proc_bad = _run_cli([
+        sys.executable, script,
+        "--recipe", "highlight_residues",
+        "--structure", os.path.join(ASSETS_DIR, "synthetic_monomer.pdb"),
+        "--active-residues", "9999",
+        "--out-png", str(tmp_path / "bad.png"),
+        "--out-pse", str(tmp_path / "bad.pse"),
+        "--json",
+    ])
+    assert proc_bad.returncode != 0
+    assert json.loads(proc_bad.stdout)["success"] is False
+
+
+# --- Finding #3 & #13A: fetch_structure validation, path traversal, atomic cleanup, bounded reads ---
+
+@pytest.mark.parametrize("bad_pdb", ["", "../a", "a/b1", "?x=1", "0ABC", "1UBQ2"])
+def test_fetch_rcsb_rejects_invalid_and_traversal_ids(bad_pdb, tmp_path):
+    with pytest.raises(ValueError):
+        fetch_structure.fetch_rcsb_pdb(bad_pdb, str(tmp_path))
+
+
+@pytest.mark.parametrize("bad_uniprot", ["", "../evil", "../../evil", "output.pdb", "P123"])
+def test_fetch_alphafold_rejects_invalid_and_traversal_ids(bad_uniprot, tmp_path):
+    with pytest.raises(ValueError):
+        fetch_structure.fetch_alphafold_db(bad_uniprot, str(tmp_path))
+
+
+def test_fetch_alphafold_rejects_invalid_format(tmp_path):
+    with pytest.raises(ValueError, match="Unsupported format"):
+        fetch_structure.fetch_alphafold_db("P04637", str(tmp_path), file_format="../evil")
+
+
+def test_fetch_cli_empty_pdb_flag_does_not_crash_with_attribute_error():
+    script = os.path.join(SCRIPTS_DIR, "fetch_structure.py")
+    proc = _run_cli([sys.executable, script, "--pdb", ""])
+    assert proc.returncode != 0
+    assert "Invalid PDB accession code" in proc.stderr
+    assert "AttributeError" not in proc.stderr
+
+
+class _FakeHTTPResponse:
+    def __init__(self, chunks, raise_timeout=False):
+        self._chunks = list(chunks)
+        self._raise_timeout = raise_timeout
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def read(self, _size=-1):
+        if self._chunks:
+            return self._chunks.pop(0)
+        if self._raise_timeout:
+            raise TimeoutError("socket timed out during body read")
+        return b""
+
+
+def test_fetch_corrupt_response_leaves_no_file_on_disk(tmp_path):
+    with patch("urllib.request.urlopen", return_value=_FakeHTTPResponse([b"<html>404 error</html>"])):
+        with pytest.raises(ValueError):
+            fetch_structure.fetch_rcsb_pdb("1UBQ", str(tmp_path), file_format="cif")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_fetch_bounded_download_and_timeout_cleanup(tmp_path):
+    with patch("urllib.request.urlopen", return_value=_FakeHTTPResponse([b"A" * 64, b"B" * 64])):
+        with pytest.raises(RuntimeError, match="exceeded maximum allowed size"):
+            fetch_structure.fetch_rcsb_pdb("1UBQ", str(tmp_path), file_format="cif", max_bytes=100)
+    assert list(tmp_path.iterdir()) == []
+
+    with patch("urllib.request.urlopen", return_value=_FakeHTTPResponse([b"ATOM"], raise_timeout=True)):
+        with pytest.raises(RuntimeError, match="Timed out"):
+            fetch_structure.fetch_alphafold_db("A0A024RBG1", str(tmp_path), file_format="pdb")
+    assert list(tmp_path.iterdir()) == []
+
+
+# --- Finding #4: resolve_coordinate_input classification ---
+
+def test_resolve_coordinate_input_never_misclassifies_local_paths():
+    with (
+        patch.object(pymol_runner, "fetch_rcsb_pdb") as mock_pdb,
+        patch.object(pymol_runner, "fetch_alphafold_db") as mock_af,
+    ):
+        for local_name in ("output.pdb", "prot.pdb", "p53.pdb", "pdb/a.pdb", "missing.cif"):
+            resolved = pymol_runner.resolve_coordinate_input(local_name)
+            assert resolved == local_name
+        mock_pdb.assert_not_called()
+        mock_af.assert_not_called()
+
+        mock_af.return_value = "data/structures/AF-A0A024RBG1-F1-model_v4.pdb"
+        assert pymol_runner.resolve_coordinate_input("A0A024RBG1").endswith("AF-A0A024RBG1-F1-model_v4.pdb")
+        mock_af.assert_called_once()
+
+        mock_pdb.return_value = "data/structures/1ubq.cif"
+        assert pymol_runner.resolve_coordinate_input("1UBQ").endswith("1ubq.cif")
+        mock_pdb.assert_called_once()
+
+
+# --- Finding #5: --json exit code, pure stdout, and --dashboard "" fail-closed ---
+
+def test_pymol_runner_json_error_exits_nonzero_and_dashboard_json_is_pure(tmp_path):
+    script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
+
+    # Failure under --json MUST exit non-zero and emit valid JSON
+    proc_fail = _run_cli([
+        sys.executable, script,
+        "--structure", str(tmp_path / "does_not_exist.pdb"),
+        "--out-png", str(tmp_path / "x.png"),
+        "--out-pse", str(tmp_path / "x.pse"),
+        "--json",
+    ])
+    assert proc_fail.returncode != 0
+    err_payload = json.loads(proc_fail.stdout)
+    assert err_payload["success"] is False
+
+    # Empty --dashboard "" MUST fail closed
+    proc_empty_dash = _run_cli([
+        sys.executable, script,
+        "--structure", os.path.join(ASSETS_DIR, "synthetic_monomer.pdb"),
+        "--dashboard", "",
+    ])
+    assert proc_empty_dash.returncode != 0
+
+    # --json + --dashboard MUST emit pure JSON without plain-text prefix
+    out_dash = str(tmp_path / "combo_dash.html")
+    proc_combo = _run_cli([
+        sys.executable, script,
+        "--recipe", "secondary_structure",
+        "--structure", os.path.join(ASSETS_DIR, "synthetic_monomer.pdb"),
+        "--out-png", str(tmp_path / "c.png"),
+        "--out-pse", str(tmp_path / "c.pse"),
+        "--dashboard", out_dash,
+        "--json",
+    ])
+    assert proc_combo.returncode == 0, f"STDOUT: {proc_combo.stdout}\nSTDERR: {proc_combo.stderr}"
+    combo_payload = json.loads(proc_combo.stdout)
+    assert combo_payload["success"] is True
+    assert combo_payload["dashboard"] == out_dash
+    assert os.path.isfile(out_dash)
+
+
+# --- Finding #6 & #7: Stored XSS / </script> breakout escaping & OSS hygiene ---
+
+def test_dashboard_escapes_script_breakout_and_xss_filenames(tmp_path):
+    evil_pdb = tmp_path / "xss'test<img src=x>.pdb"
+    evil_pdb.write_text(
+        "TITLE     </script><script>alert(1)</script>\n"
+        "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 85.00           C\n"
+        "END\n",
+        encoding="utf-8",
+    )
+    html_out = generate_dashboard.build_dashboard_html(
+        structure_path=str(evil_pdb),
+        png_path="",
+        pse_path="",
+        recipe="secondary_structure",
+    )
+    assert "</script><script>alert(1)</script>" not in html_out
+    assert "<img src=x>" not in html_out
+    assert "tr.innerHTML" not in html_out
+    assert "synthetic_ligand_pocket.pdb" not in html_out
+    assert "structural_inspection" not in html_out
+    assert "/usr/local/google" not in html_out
+
+    # Extract embedded JSON scripts and verify valid JSON round-trip
+    coords_match = re.search(
+        r'<script type="application/json" id="structure-coords">(.*?)</script>',
+        html_out,
+        re.S,
+    )
+    assert coords_match is not None
+    recovered_coords = json.loads(coords_match.group(1))
+    assert "alert(1)" in recovered_coords  # Preserved safely inside JSON data, never executed as HTML
+
+    ds_match = re.search(
+        r'<script type="application/json" id="session-datasets">(.*?)</script>',
+        html_out,
+        re.S,
+    )
+    assert ds_match is not None
+    ds_obj = json.loads(ds_match.group(1))
+    assert list(ds_obj.keys()) == [evil_pdb.name]
+
+
+# --- Finding #8 & #13B: mmCIF loop termination, B="?", NMR parity, .PDB.GZ, dirs, HETATM chains, icodes ---
+
+def test_mmcif_loop_termination_missing_bfactor_and_multimodel_parity(tmp_path):
+    cif_file = tmp_path / "edge_case.cif"
+    cif_file.write_text(
+        "data_edge\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n"
+        "_atom_site.id\n"
+        "_atom_site.type_symbol\n"
+        "_atom_site.label_atom_id\n"
+        "_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n"
+        "_atom_site.label_seq_id\n"
+        "_atom_site.Cartn_x\n"
+        "_atom_site.Cartn_y\n"
+        "_atom_site.Cartn_z\n"
+        "_atom_site.B_iso_or_equiv\n"
+        "_atom_site.pdbx_PDB_model_num\n"
+        "ATOM 1 C CA ALA A 1 1.0 2.0 3.0 ? 1\n"
+        "ATOM 2 C CA GLY A 2 4.0 5.0 6.0 . 1\n"
+        "HETATM 3 C C1 LIG B 1 7.0 8.0 9.0 40.0 1\n"
+        "ATOM 4 C CA ALA A 1 1.5 2.5 3.5 ? 2\n"
+        "ATOM 5 C CA GLY A 2 4.5 5.5 6.5 . 2\n"
+        "HETATM 6 C C1 LIG B 1 7.5 8.5 9.5 40.0 2\n"
+        "#\n"
+        "_citation.title\n"
+        "This citation line has more than twelve whitespace separated tokens to trigger bug\n",
+        encoding="utf-8",
+    )
+
+    val = validate_structure.validate_structure(str(cif_file))
+    assert val["total_atoms"] == 3
+    assert val["polymer_atoms"] == 2
+    assert val["hetero_atoms"] == 1
+    assert val["model_count"] == 2
+    assert val["is_multi_state"] is True
+    assert val["detected_ligands"] == ["LIG"]
+    assert val["chains"] == ["A", "B"]
+
+    atoms = generate_dashboard.parse_atoms_from_file(str(cif_file))
+    assert len(atoms) == 3
+    assert atoms[0]["b"] == 0.0
+    assert atoms[1]["b"] == 0.0
+    assert atoms[2]["b"] == 40.0
+    # Must NOT fabricate HELIX/SHEET when no secondary structure records exist
+    assert atoms[0]["ss"] == "LOOP"
+    assert atoms[1]["ss"] == "LOOP"
+    assert atoms[2]["ss"] == "HETATM"
+
+
+def test_uppercase_gz_nmr_parity_directory_hetatm_chain_and_icodes(tmp_path):
+    # Uppercase .PDB.GZ
+    src_pdb = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
+    upper_gz = tmp_path / "UPPER.PDB.GZ"
+    with open(src_pdb, "rb") as f_in, gzip.open(upper_gz, "wb") as f_out:
+        f_out.writelines(f_in)
+    val_gz = validate_structure.validate_structure(str(upper_gz))
+    assert val_gz["is_compressed"] is True
+    assert val_gz["total_atoms"] == 100
+    assert len(generate_dashboard.parse_atoms_from_file(str(upper_gz))) == 100
+
+    # NMR ensemble parity between validator and dashboard
+    nmr_path = os.path.join(ASSETS_DIR, "synthetic_nmr_ensemble.pdb")
+    val_nmr = validate_structure.validate_structure(nmr_path)
+    atoms_nmr = generate_dashboard.parse_atoms_from_file(nmr_path)
+    assert val_nmr["model_count"] == 2
+    assert val_nmr["total_atoms"] == len(atoms_nmr) == 40
+
+    # Directory passed to validate_structure raises ValueError (not IsADirectoryError)
+    with pytest.raises(ValueError, match="not a file"):
+        validate_structure.validate_structure(str(tmp_path))
+
+    # HETATM-only chain & PDB insertion codes (column 27)
+    icode_pdb = tmp_path / "het_icode.pdb"
+    icode_pdb.write_text(
+        "HETATM    1  C1  LIG Z  10A      1.000   2.000   3.000  1.00 20.00           C\n"
+        "HETATM    2  C2  LIG Z  10B      2.000   3.000   4.000  1.00 20.00           C\n"
+        "END\n",
+        encoding="utf-8",
+    )
+    val_het = validate_structure.validate_structure(str(icode_pdb))
+    assert val_het["chains"] == ["Z"]
+    assert val_het["unique_residues"] == 2
+    assert val_het["detected_ligands"] == ["LIG"]
+
+
+# --- Finding #9: generate_dashboard fail-closed CLI flags & metric validation ---
+
+def test_generate_dashboard_cli_fail_closed_flags_and_metrics(tmp_path):
+    script = os.path.join(SCRIPTS_DIR, "generate_dashboard.py")
+    pdb_path = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
+    out_html = str(tmp_path / "dash.html")
+
+    # Missing --metrics file fails closed
+    p_missing = _run_cli([sys.executable, script, "--structure", pdb_path, "--metrics", str(tmp_path / "nope.json"), "--output", out_html])
+    assert p_missing.returncode != 0
+
+    # Empty --metrics "" fails closed
+    p_empty = _run_cli([sys.executable, script, "--structure", pdb_path, "--metrics", "", "--output", out_html])
+    assert p_empty.returncode != 0
+
+    # Non-object JSON array fails closed without AttributeError
+    arr_metrics = tmp_path / "arr.json"
+    arr_metrics.write_text("[1, 2, 3]", encoding="utf-8")
+    p_arr = _run_cli([sys.executable, script, "--structure", pdb_path, "--metrics", str(arr_metrics), "--output", out_html])
+    assert p_arr.returncode != 0
+    assert "AttributeError" not in p_arr.stderr
+
+    # String numeric metrics succeed cleanly
+    str_metrics = tmp_path / "str_nums.json"
+    str_metrics.write_text('{"rmsd": "0.42", "distance": "3.14"}', encoding="utf-8")
+    p_ok = _run_cli([sys.executable, script, "--structure", pdb_path, "--metrics", str(str_metrics), "--output", out_html])
+    assert p_ok.returncode == 0, p_ok.stderr
+    html_text = open(out_html, encoding="utf-8").read()
+    assert "0.420" in html_text
+    assert "3.140" in html_text
+
+    # Missing --png fails closed
+    p_png = _run_cli([sys.executable, script, "--structure", pdb_path, "--png", str(tmp_path / "missing.png"), "--output", out_html])
+    assert p_png.returncode != 0
+
+    # Empty --output "" fails closed
+    p_out = _run_cli([sys.executable, script, "--structure", pdb_path, "--output", ""])
+    assert p_out.returncode != 0

@@ -4,6 +4,7 @@ Smoke tests verifying engine initialization, license compliance, and synthetic a
 """
 
 import os
+import sys
 import pytest
 
 
@@ -32,8 +33,9 @@ def test_apache_license_file_exists():
 
 
 def test_osmesa_headless_environment():
-    """Verify off-screen mesa rasterization variable is configured."""
-    assert os.environ.get("PYOPENGL_PLATFORM") == "osmesa"
+    """Verify off-screen mesa rasterization variable is configured on Linux."""
+    if sys.platform.startswith("linux"):
+        assert os.environ.get("PYOPENGL_PLATFORM") == "osmesa"
 
 
 def test_pymol_cmd_initialization(pymol_cmd):

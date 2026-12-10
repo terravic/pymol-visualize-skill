@@ -4,10 +4,12 @@ Enforces OSMesa headless environment and provides synthetic test assets.
 """
 
 import os
+import sys
 import pytest
 
-# Ensure headless environment variable is set before any PyMOL imports occur
-os.environ["PYOPENGL_PLATFORM"] = "osmesa"
+# Ensure headless OSMesa rendering on Linux before any PyMOL imports occur
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("PYOPENGL_PLATFORM", "osmesa")
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ASSETS_DIR = os.path.join(ROOT_DIR, "assets")
@@ -27,7 +29,7 @@ def pymol_cmd():
     yield cmd
 
     try:
-        cmd.quit()
+        cmd.delete("all")
     except Exception:
         pass
 

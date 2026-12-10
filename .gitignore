@@ -16,7 +16,7 @@ env/
 .ipynb_checkpoints/
 *.ipynb_checkpoints
 
-# --- Node / A2UI tooling ---
+# --- Node ---
 node_modules/
 npm-debug.log*
 yarn-error.log*
@@ -48,20 +48,8 @@ Thumbs.db
 .vscode/
 *.swp
 
-CLAUDE.md
-.claude/
-
-.refs/
-
-.adk/
-
 # --- Local / Personal Notes ---
 TODO*.md
 *.local.md
-
 notes/
-
-# Per-component build backlogs - dev working docs, deliberately unshared. The committed
-# per-component README carries what a reader needs; BUILD-NOTES carries what is still owed.
-BUILD-NOTES.md
 

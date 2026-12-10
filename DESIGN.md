@@ -24,9 +24,7 @@ All dashboards must be built to run natively within the platform's Canvas enviro
 
 * **Native Sandbox Execution:** The Canvas platform renders UI inside a sandboxed iframe. All dashboards must be self-contained, using native HTML5, modern CSS, and vanilla JavaScript (or via reliable, CDN-delivered ES modules).
 * **Interactive Iteration:** UI elements must support dynamic rendering and iterative state updates. State should be managed seamlessly inside the client-side JS context.
-* **Testability (dashboard.html):** For local verification and immediate platform rendering, you must emit the standalone HTML file as a user-facing artifact named `dashboard.html`. When doing so, use write_to_file with:
-  `ArtifactMetadata: { UserFacing: true, Summary: "Interactive Evaluation Dashboard", RequestFeedback: false }`
-  This ensures the file immediately opens and renders directly in the agent harness preview pane.
+* **Testability (`ui/dashboard.html`):** For local verification and browser rendering, emit a self-contained HTML file at `ui/dashboard.html` that opens cleanly in any modern browser without requiring a build step or backend server.
 * **Production Data Only:** Never hardcode dummy or mock "lorem ipsum" data in the production rendering phase. The dashboard must process and render the actual, real-world data provided by the user session. Synthetic data is permitted only in the generated local test file.
 
 ---
@@ -87,7 +85,7 @@ Use the following semantic and functional color palettes for data representation
 
 ## 6. Verification Checklist
 Before completing a task, verify the generated dashboard against this checklist:
-1. Does the dashboard output dynamically to a standalone `dashboard.html` artifact with correct metadata?
+1. Does the dashboard output dynamically to a standalone `ui/dashboard.html` file?
 2. Is the theme toggle a single, minimalist, textless icon button?
 3. Have all redundant ornamental UI elements, decorative gridlines, and purple-lavender gradients been stripped?
 4. Are the data visualizations (charts, graphs, matrices, 3D elements) colorful, lively, and highly readable, avoiding flat grayscales?
