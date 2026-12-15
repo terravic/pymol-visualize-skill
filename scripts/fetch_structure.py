@@ -6,9 +6,9 @@ Retrieves macromolecular coordinate files from public structural biology reposit
 """
 
 import argparse
+import contextlib
 import os
 import re
-import socket
 import sys
 import tempfile
 import urllib.error
@@ -29,15 +29,13 @@ CHUNK_SIZE = 65536
 
 
 def _validate_format(file_format: str) -> str:
-    if not isinstance(file_format, str):
-        raise ValueError(f"Unsupported format: {file_format!r}. Use 'cif' or 'pdb'.")
-    fmt = file_format.strip().lower()
+    fmt = file_format.strip().lower() if isinstance(file_format, str) else ""
     if fmt not in VALID_FORMATS:
         raise ValueError(f"Unsupported format: {file_format!r}. Use 'cif' or 'pdb'.")
     return fmt
 
 
-def _safe_dest_path(output_dir: str, filename: str) -> tuple[str, str]:
+def _prepare_dest_path(output_dir: str, filename: str) -> tuple[str, str]:
     if not isinstance(output_dir, str) or not output_dir.strip():
         raise ValueError("Output directory cannot be empty.")
     expanded_dir = os.path.abspath(os.path.expanduser(output_dir))
@@ -56,48 +54,49 @@ def _download_and_validate(
     label: str,
     max_bytes: int = MAX_DOWNLOAD_BYTES,
 ) -> str:
-    expanded_dir, dest_path = _safe_dest_path(output_dir, filename)
+    expanded_dir, dest_path = _prepare_dest_path(output_dir, filename)
     print(f"Fetching {label} from {url}...")
 
     tmp_path = None
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "PyMOL-Visualize-Skill/1.0"})
-        with urllib.request.urlopen(req, timeout=30) as response:
-            with tempfile.NamedTemporaryFile(
+        with (
+            urllib.request.urlopen(req, timeout=30) as response,
+            tempfile.NamedTemporaryFile(
                 dir=expanded_dir,
                 prefix=".tmp_fetch_",
                 suffix=f".{file_format}",
                 delete=False,
-            ) as tmp_file:
-                tmp_path = tmp_file.name
-                total_bytes = 0
-                while True:
-                    chunk = response.read(CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    total_bytes += len(chunk)
-                    if total_bytes > max_bytes:
-                        raise RuntimeError(
-                            f"Download for {label} exceeded maximum allowed size ({max_bytes} bytes)."
-                        )
-                    tmp_file.write(chunk)
+            ) as tmp_file,
+        ):
+            tmp_path = tmp_file.name
+            total_bytes = 0
+            for chunk in iter(lambda: response.read(CHUNK_SIZE), b""):
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise RuntimeError(
+                        f"Download for {label} exceeded maximum allowed size ({max_bytes} bytes)."
+                    )
+                tmp_file.write(chunk)
 
         # Validate staged file before publishing to destination path
         val_results = validate_structure(tmp_path)
         os.replace(tmp_path, dest_path)
         tmp_path = None
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"HTTP error {exc.code} fetching {label} from {url}: {exc.reason}") from exc
+        try:
+            code, reason = exc.code, exc.reason
+        finally:
+            exc.close()
+        raise RuntimeError(f"HTTP error {code} fetching {label} from {url}: {reason}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Network error fetching {label}: {exc.reason}") from exc
-    except (TimeoutError, socket.timeout) as exc:
+    except TimeoutError as exc:
         raise RuntimeError(f"Timed out fetching {label} from {url}") from exc
     finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
+        if tmp_path:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
-            except OSError:
-                pass
 
     print(
         f"Downloaded and validated {dest_path}: "
@@ -162,7 +161,7 @@ def main():
     group.add_argument("--uniprot", help="UniProt accession ID for AlphaFold prediction (e.g. P04637)")
 
     parser.add_argument("--output-dir", default="data/structures", help="Output directory to save coordinates")
-    parser.add_argument("--format", choices=["cif", "pdb"], default="cif", help="Coordinate format (cif or pdb)")
+    parser.add_argument("--format", choices=sorted(VALID_FORMATS), default="cif", help="Coordinate format (cif or pdb)")
 
     args = parser.parse_args()
 

@@ -13,20 +13,37 @@ Strictly adheres to DESIGN.md specifications:
 
 import argparse
 import base64
+from bisect import bisect_right
+from collections import defaultdict
 import html
+import itertools
 import json
-import logging
 import math
 import os
 import sys
 
 try:
-    from .validate_structure import CIF_STOP_PREFIXES, _open_coordinate_file, validate_structure
+    from .validate_structure import (
+        CIF_MISSING_VALUES,
+        CIF_STOP_PREFIXES,
+        _is_cif_file,
+        _iter_cif_atom_site_rows,
+        _open_coordinate_file,
+        validate_structure,
+    )
 except ImportError:
-    from validate_structure import CIF_STOP_PREFIXES, _open_coordinate_file, validate_structure
+    from validate_structure import (
+        CIF_MISSING_VALUES,
+        CIF_STOP_PREFIXES,
+        _is_cif_file,
+        _iter_cif_atom_site_rows,
+        _open_coordinate_file,
+        validate_structure,
+    )
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("generate_dashboard")
+_NEIGHBOR_OFFSETS = tuple(itertools.product((-1, 0, 1), repeat=3))
+_CONTACT_CUTOFF = 8.0
+_CONTACT_CUTOFF_SQ = _CONTACT_CUTOFF * _CONTACT_CUTOFF
 
 
 def _safe_json_for_script(obj) -> str:
@@ -39,18 +56,6 @@ def _safe_json_for_script(obj) -> str:
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
-
-
-def _to_repo_relative_path(path_str: str) -> str:
-    """Returns a CWD-relative path only when strictly inside CWD; avoids prefix collisions."""
-    expanded = os.path.abspath(os.path.expanduser(path_str))
-    cwd = os.path.abspath(os.getcwd())
-    try:
-        if os.path.commonpath([expanded, cwd]) == cwd:
-            return os.path.relpath(expanded, cwd)
-    except ValueError:
-        pass
-    return expanded
 
 
 def _to_safe_display_path(path_str: str) -> str:
@@ -79,175 +84,190 @@ def _parse_optional_float(value, name: str):
     return parsed
 
 
+def _build_ss_index(intervals: list[tuple[str, int, int]]) -> dict[str, tuple[list[int], list[int]]]:
+    grouped: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for chain_id, start_resi, end_resi in intervals:
+        grouped[chain_id].append((start_resi, end_resi))
+
+    index: dict[str, tuple[list[int], list[int]]] = {}
+    for chain_id, spans in grouped.items():
+        spans.sort()
+        starts: list[int] = []
+        ends: list[int] = []
+        for start_resi, end_resi in spans:
+            if starts and start_resi <= ends[-1] + 1:
+                if end_resi > ends[-1]:
+                    ends[-1] = end_resi
+            else:
+                starts.append(start_resi)
+                ends.append(end_resi)
+        index[chain_id] = (starts, ends)
+    return index
+
+
+def _in_ss_index(index: dict[str, tuple[list[int], list[int]]], chain_id: str, resi: int) -> bool:
+    entry = index.get(chain_id)
+    if entry is None:
+        return False
+    starts, ends = entry
+    pos = bisect_right(starts, resi) - 1
+    return pos >= 0 and resi <= ends[pos]
+
+
+def _parse_pdb_atoms(structure_path: str) -> tuple[list, list[tuple[str, int, int]], list[tuple[str, int, int]]]:
+    atoms = []
+    helices: list[tuple[str, int, int]] = []
+    sheets: list[tuple[str, int, int]] = []
+    model_count = 0
+
+    with _open_coordinate_file(structure_path) as f:
+        for line in f:
+            rec = line[:6].strip()
+            if rec == "MODEL":
+                model_count += 1
+            elif rec == "HELIX":
+                try:
+                    chain_id = line[19:20].strip() or "A"
+                    helices.append((chain_id, int(line[21:25].strip()), int(line[33:37].strip())))
+                except ValueError:
+                    pass
+            elif rec == "SHEET":
+                try:
+                    chain_id = line[21:22].strip() or "A"
+                    sheets.append((chain_id, int(line[22:26].strip()), int(line[33:37].strip())))
+                except ValueError:
+                    pass
+            elif rec in {"ATOM", "HETATM"} and model_count <= 1:
+                try:
+                    serial = int(line[6:11].strip() or len(atoms) + 1)
+                    name = line[12:16].strip()
+                    resn = line[17:20].strip()
+                    chain = line[21:22].strip() or "A"
+                    resi = int(line[22:26].strip() or 0)
+                    x = float(line[30:38].strip())
+                    y = float(line[38:46].strip())
+                    z = float(line[46:54].strip())
+                    bfactor = float(line[60:66].strip() or 0.0)
+                    elem = line[76:78].strip() if len(line) >= 78 else name[:1]
+                    atoms.append({
+                        "serial": serial,
+                        "group": rec,
+                        "name": name,
+                        "resn": resn,
+                        "chain": chain,
+                        "resi": resi,
+                        "x": round(x, 3),
+                        "y": round(y, 3),
+                        "z": round(z, 3),
+                        "b": round(bfactor, 2),
+                        "elem": elem,
+                    })
+                except ValueError:
+                    pass
+    return atoms, helices, sheets
+
+
+def _resolve_dashboard_cif_columns(col: dict[str, int]) -> tuple[int, ...]:
+    return (
+        col.get("_atom_site.pdbx_PDB_model_num", -1),
+        col.get("_atom_site.group_PDB", -1),
+        col.get("_atom_site.id", -1),
+        col.get("_atom_site.auth_atom_id", col.get("_atom_site.label_atom_id", -1)),
+        col.get("_atom_site.auth_comp_id", col.get("_atom_site.label_comp_id", -1)),
+        col.get("_atom_site.auth_asym_id", col.get("_atom_site.label_asym_id", -1)),
+        col.get("_atom_site.auth_seq_id", col.get("_atom_site.label_seq_id", -1)),
+        col.get("_atom_site.Cartn_x", -1),
+        col.get("_atom_site.Cartn_y", -1),
+        col.get("_atom_site.Cartn_z", -1),
+        col.get("_atom_site.B_iso_or_equiv", -1),
+        col.get("_atom_site.type_symbol", -1),
+    )
+
+
+def _parse_cif_atoms(structure_path: str) -> list:
+    atoms = []
+    first_model = None
+    last_col_index = None
+    model_idx = grp_idx = id_idx = atom_idx = comp_idx = asym_idx = -1
+    seq_idx = x_idx = y_idx = z_idx = b_idx = elem_idx = -1
+
+    for col_index, tokens in _iter_cif_atom_site_rows(structure_path):
+        if col_index is not last_col_index:
+            (
+                model_idx, grp_idx, id_idx, atom_idx, comp_idx, asym_idx,
+                seq_idx, x_idx, y_idx, z_idx, b_idx, elem_idx,
+            ) = _resolve_dashboard_cif_columns(col_index)
+            last_col_index = col_index
+
+        model_val = tokens[model_idx] if model_idx >= 0 else ""
+        if model_val not in CIF_MISSING_VALUES:
+            if first_model is None:
+                first_model = model_val
+            elif model_val != first_model:
+                continue
+
+        try:
+            group = tokens[grp_idx] if grp_idx >= 0 else "ATOM"
+            serial = int(tokens[id_idx]) if id_idx >= 0 else len(atoms) + 1
+            name = tokens[atom_idx] if atom_idx >= 0 else "CA"
+            resn = tokens[comp_idx] if comp_idx >= 0 else "ALA"
+            chain = tokens[asym_idx] if asym_idx >= 0 else "A"
+            resi_str = tokens[seq_idx] if seq_idx >= 0 else "1"
+            resi = int(resi_str) if resi_str.lstrip("-").isdigit() else len(atoms) + 1
+            x = float(tokens[x_idx]) if x_idx >= 0 else 0.0
+            y = float(tokens[y_idx]) if y_idx >= 0 else 0.0
+            z = float(tokens[z_idx]) if z_idx >= 0 else 0.0
+            b_raw = tokens[b_idx] if b_idx >= 0 else "0.0"
+            bfactor = 0.0 if b_raw in CIF_MISSING_VALUES else float(b_raw)
+            elem = tokens[elem_idx] if elem_idx >= 0 else name[:1]
+            atoms.append({
+                "serial": serial,
+                "group": group,
+                "name": name,
+                "resn": resn,
+                "chain": chain,
+                "resi": resi,
+                "x": round(x, 3),
+                "y": round(y, 3),
+                "z": round(z, 3),
+                "b": round(bfactor, 2),
+                "elem": elem,
+                "ss": "HETATM" if group == "HETATM" else "LOOP",
+            })
+        except ValueError:
+            pass
+    return atoms
+
+
 def parse_atoms_from_file(structure_path: str) -> list:
     """
     Parses atomic records from PDB or mmCIF coordinate files into structured dicts.
     """
-    atoms = []
-    helices = []
-    sheets = []
+    if _is_cif_file(structure_path):
+        return _parse_cif_atoms(structure_path)
 
-    expanded_path = os.path.expanduser(structure_path)
-    clean_path = expanded_path[:-3] if expanded_path.lower().endswith(".gz") else expanded_path
-    ext = os.path.splitext(clean_path)[1].lower()
-    is_cif = ext in {".cif", ".mmcif"}
+    atoms, helices, sheets = _parse_pdb_atoms(structure_path)
+    if not helices and not sheets:
+        for atom in atoms:
+            atom["ss"] = "HETATM" if atom["group"] == "HETATM" else "LOOP"
+        return atoms
 
-    if not is_cif:
-        with _open_coordinate_file(structure_path) as f:
-            in_first_model = True
-            seen_model = False
-            for line in f:
-                rec = line[:6].strip()
-                if rec == "MODEL":
-                    if seen_model:
-                        in_first_model = False
-                    seen_model = True
-                elif rec == "HELIX":
-                    try:
-                        c_id = line[19:20].strip() or "A"
-                        s_res = int(line[21:25].strip())
-                        e_res = int(line[33:37].strip())
-                        helices.append((c_id, s_res, e_res))
-                    except (ValueError, IndexError):
-                        pass
-                elif rec == "SHEET":
-                    try:
-                        c_id = line[21:22].strip() or "A"
-                        s_res = int(line[22:26].strip())
-                        e_res = int(line[33:37].strip())
-                        sheets.append((c_id, s_res, e_res))
-                    except (ValueError, IndexError):
-                        pass
-                elif rec in {"ATOM", "HETATM"} and in_first_model:
-                    try:
-                        serial = int(line[6:11].strip() or len(atoms) + 1)
-                        name = line[12:16].strip()
-                        resn = line[17:20].strip()
-                        chain = line[21:22].strip() or "A"
-                        resi = int(line[22:26].strip() or 0)
-                        x = float(line[30:38].strip())
-                        y = float(line[38:46].strip())
-                        z = float(line[46:54].strip())
-                        b = float(line[60:66].strip() or 0.0)
-                        elem = line[76:78].strip() if len(line) >= 78 else name[:1]
-                        atoms.append({
-                            "serial": serial,
-                            "group": rec,
-                            "name": name,
-                            "resn": resn,
-                            "chain": chain,
-                            "resi": resi,
-                            "x": round(x, 3),
-                            "y": round(y, 3),
-                            "z": round(z, 3),
-                            "b": round(b, 2),
-                            "elem": elem,
-                        })
-                    except (ValueError, IndexError):
-                        pass
-    else:
-        in_loop = False
-        headers = []
-        first_model = None
-        seen_data_row = False
-        with _open_coordinate_file(structure_path) as f:
-            for line in f:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                if stripped == "loop_":
-                    in_loop = False
-                    headers = []
-                    seen_data_row = False
-                    continue
-                if stripped.startswith("_atom_site."):
-                    if seen_data_row:
-                        headers = []
-                        seen_data_row = False
-                    in_loop = True
-                    headers.append(stripped)
-                    continue
-                if in_loop and (
-                    stripped.startswith(CIF_STOP_PREFIXES)
-                    or (stripped.startswith("_") and not stripped.startswith("_atom_site."))
-                ):
-                    in_loop = False
-                    headers = []
-                    seen_data_row = False
-                    continue
-                if in_loop and headers:
-                    tokens = stripped.split()
-                    if len(tokens) >= len(headers):
-                        seen_data_row = True
-                        row = dict(zip(headers, tokens))
-                        model_val = row.get("_atom_site.pdbx_PDB_model_num", "")
-                        if model_val not in {"", ".", "?"}:
-                            if first_model is None:
-                                first_model = model_val
-                            elif model_val != first_model:
-                                continue
-                        try:
-                            grp = row.get("_atom_site.group_PDB", "ATOM")
-                            serial = int(row.get("_atom_site.id", len(atoms) + 1))
-                            name = row.get("_atom_site.auth_atom_id") or row.get("_atom_site.label_atom_id", "CA")
-                            resn = row.get("_atom_site.auth_comp_id") or row.get("_atom_site.label_comp_id", "ALA")
-                            chain = row.get("_atom_site.auth_asym_id") or row.get("_atom_site.label_asym_id", "A")
-                            resi_str = row.get("_atom_site.auth_seq_id") or row.get("_atom_site.label_seq_id", "1")
-                            resi = int(resi_str) if resi_str.lstrip("-").isdigit() else len(atoms) + 1
-                            x = float(row.get("_atom_site.Cartn_x", 0.0))
-                            y = float(row.get("_atom_site.Cartn_y", 0.0))
-                            z = float(row.get("_atom_site.Cartn_z", 0.0))
-                            b_raw = row.get("_atom_site.B_iso_or_equiv", "0.0")
-                            b = 0.0 if b_raw in {"?", ".", ""} else float(b_raw)
-                            elem = row.get("_atom_site.type_symbol", name[:1])
-                            atoms.append({
-                                "serial": serial,
-                                "group": grp,
-                                "name": name,
-                                "resn": resn,
-                                "chain": chain,
-                                "resi": resi,
-                                "x": round(x, 3),
-                                "y": round(y, 3),
-                                "z": round(z, 3),
-                                "b": round(b, 2),
-                                "elem": elem,
-                            })
-                        except (ValueError, IndexError):
-                            pass
-
-    for a in atoms:
-        if a["group"] == "HETATM":
-            a["ss"] = "HETATM"
-            continue
-        ss_val = "LOOP"
-        for c_id, s_r, e_r in helices:
-            if a["chain"] == c_id and s_r <= a["resi"] <= e_r:
-                ss_val = "HELIX"
-                break
-        if ss_val == "LOOP":
-            for c_id, s_r, e_r in sheets:
-                if a["chain"] == c_id and s_r <= a["resi"] <= e_r:
-                    ss_val = "SHEET"
-                    break
-        a["ss"] = ss_val
-
+    helix_index = _build_ss_index(helices)
+    sheet_index = _build_ss_index(sheets)
+    for atom in atoms:
+        if atom["group"] == "HETATM":
+            atom["ss"] = "HETATM"
+        elif _in_ss_index(helix_index, atom["chain"], atom["resi"]):
+            atom["ss"] = "HELIX"
+        elif _in_ss_index(sheet_index, atom["chain"], atom["resi"]):
+            atom["ss"] = "SHEET"
+        else:
+            atom["ss"] = "LOOP"
     return atoms
 
 
-def calculate_bfactor_distribution(structure_path: str) -> dict:
-    """
-    Parses B-factors (pLDDT scores) directly from real coordinate records.
-    Calculates exact counts and percentages across canonical confidence bins:
-    - >= 90: Very high confidence
-    - 70-90: Confident
-    - 50-70: Low confidence
-    - < 50:  Very low confidence (Critical anomaly)
-    """
-    atoms = parse_atoms_from_file(structure_path)
-    b_factors = [a["b"] for a in atoms]
-
-    if not b_factors:
+def _summarize_bfactors(atoms: list) -> dict:
+    if not atoms:
         return {
             "total": 0,
             "very_high": 0, "very_high_pct": 0.0,
@@ -259,26 +279,53 @@ def calculate_bfactor_distribution(structure_path: str) -> dict:
             "max_b": 0.0,
         }
 
-    total = len(b_factors)
-    vh = sum(1 for b in b_factors if b >= 90.0)
-    conf = sum(1 for b in b_factors if 70.0 <= b < 90.0)
-    low = sum(1 for b in b_factors if 50.0 <= b < 70.0)
-    vl = sum(1 for b in b_factors if b < 50.0)
+    very_high = confident = low = very_low = 0
+    first_b = atoms[0]["b"]
+    min_b = max_b = first_b
+    sum_b = 0.0
+    for atom in atoms:
+        bfactor = atom["b"]
+        sum_b += bfactor
+        if bfactor < min_b:
+            min_b = bfactor
+        elif bfactor > max_b:
+            max_b = bfactor
+        if bfactor >= 90.0:
+            very_high += 1
+        elif bfactor >= 70.0:
+            confident += 1
+        elif bfactor >= 50.0:
+            low += 1
+        else:
+            very_low += 1
 
+    total = len(atoms)
     return {
         "total": total,
-        "very_high": vh,
-        "very_high_pct": round((vh / total) * 100, 1),
-        "confident": conf,
-        "confident_pct": round((conf / total) * 100, 1),
+        "very_high": very_high,
+        "very_high_pct": round((very_high / total) * 100, 1),
+        "confident": confident,
+        "confident_pct": round((confident / total) * 100, 1),
         "low": low,
         "low_pct": round((low / total) * 100, 1),
-        "very_low": vl,
-        "very_low_pct": round((vl / total) * 100, 1),
-        "mean_b": round(sum(b_factors) / total, 2),
-        "min_b": round(min(b_factors), 2),
-        "max_b": round(max(b_factors), 2),
+        "very_low": very_low,
+        "very_low_pct": round((very_low / total) * 100, 1),
+        "mean_b": round(sum_b / total, 2),
+        "min_b": round(min_b, 2),
+        "max_b": round(max_b, 2),
     }
+
+
+def calculate_bfactor_distribution(structure_path: str) -> dict:
+    """
+    Parses B-factors (pLDDT scores) directly from real coordinate records.
+    Calculates exact counts and percentages across canonical confidence bins:
+    - >= 90: Very high confidence
+    - 70-90: Confident
+    - 50-70: Low confidence
+    - < 50:  Very low confidence (Critical anomaly)
+    """
+    return _summarize_bfactors(parse_atoms_from_file(structure_path))
 
 
 def compute_structural_geometry(atoms: list) -> dict:
@@ -289,35 +336,47 @@ def compute_structural_geometry(atoms: list) -> dict:
     if not atoms:
         return {"rg": 0.0, "span": 0.0, "contacts": 0}
 
-    n = len(atoms)
-    cx = sum(a["x"] for a in atoms) / n
-    cy = sum(a["y"] for a in atoms) / n
-    cz = sum(a["z"] for a in atoms) / n
+    sx = sy = sz = 0.0
+    ca_atoms = []
+    for atom in atoms:
+        sx += atom["x"]
+        sy += atom["y"]
+        sz += atom["z"]
+        if atom["name"] == "CA":
+            ca_atoms.append(atom)
 
+    n = len(atoms)
+    cx, cy, cz = sx / n, sy / n, sz / n
     sq_dist = sum((a["x"] - cx) ** 2 + (a["y"] - cy) ** 2 + (a["z"] - cz) ** 2 for a in atoms)
     rg = math.sqrt(sq_dist / n)
 
-    ca_atoms = [a for a in atoms if a["name"] == "CA"]
-    if len(ca_atoms) < 2:
-        ca_atoms = atoms
-
-    first_a = ca_atoms[0]
-    last_a = ca_atoms[-1]
-    span = math.sqrt(
-        (last_a["x"] - first_a["x"]) ** 2
-        + (last_a["y"] - first_a["y"]) ** 2
-        + (last_a["z"] - first_a["z"]) ** 2
+    ref_atoms = ca_atoms if len(ca_atoms) >= 2 else atoms
+    first_a, last_a = ref_atoms[0], ref_atoms[-1]
+    span = math.dist(
+        (first_a["x"], first_a["y"], first_a["z"]),
+        (last_a["x"], last_a["y"], last_a["z"]),
     )
 
+    # Spatial hash grid with 8.0 A cells (exact power of two) counts pairs (j, i) with i - j >= 2 once.
+    coords = [(a["x"], a["y"], a["z"]) for a in ref_atoms]
+    floor = math.floor
+    grid: dict[tuple[int, int, int], list[tuple[float, float, float]]] = defaultdict(list)
     contacts = 0
-    for i in range(len(ca_atoms)):
-        for j in range(i + 2, len(ca_atoms)):
-            dx = ca_atoms[i]["x"] - ca_atoms[j]["x"]
-            dy = ca_atoms[i]["y"] - ca_atoms[j]["y"]
-            dz = ca_atoms[i]["z"] - ca_atoms[j]["z"]
-            d = math.sqrt(dx * dx + dy * dy + dz * dz)
-            if d < 8.0:
-                contacts += 1
+    for i in range(2, len(coords)):
+        px, py, pz = coords[i - 2]
+        grid[(floor(px / _CONTACT_CUTOFF), floor(py / _CONTACT_CUTOFF), floor(pz / _CONTACT_CUTOFF))].append((px, py, pz))
+        xi, yi, zi = coords[i]
+        gx, gy, gz = floor(xi / _CONTACT_CUTOFF), floor(yi / _CONTACT_CUTOFF), floor(zi / _CONTACT_CUTOFF)
+        for ox, oy, oz in _NEIGHBOR_OFFSETS:
+            bucket = grid.get((gx + ox, gy + oy, gz + oz))
+            if not bucket:
+                continue
+            for xj, yj, zj in bucket:
+                dx = xi - xj
+                dy = yi - yj
+                dz = zi - zj
+                if dx * dx + dy * dy + dz * dz < _CONTACT_CUTOFF_SQ:
+                    contacts += 1
 
     return {
         "rg": round(rg, 2),
@@ -353,11 +412,19 @@ def get_base64_image(image_path: str) -> str:
     """
     Encodes PNG image as Base64 Data URI.
     """
-    if image_path and os.path.isfile(os.path.expanduser(image_path)):
-        with open(os.path.expanduser(image_path), "rb") as f:
+    if not image_path:
+        return ""
+    expanded = os.path.expanduser(image_path)
+    try:
+        with open(expanded, "rb") as f:
             encoded = base64.b64encode(f.read()).decode("utf-8")
-            return f"data:image/png;base64,{encoded}"
-    return ""
+    except (FileNotFoundError, IsADirectoryError):
+        return ""
+    except PermissionError:
+        if os.path.isdir(expanded):
+            return ""
+        raise
+    return f"data:image/png;base64,{encoded}"
 
 
 def collect_session_datasets(
@@ -379,7 +446,7 @@ def collect_session_datasets(
     if b_dist is None or geom is None:
         atoms = parse_atoms_from_file(primary_path)
         if b_dist is None:
-            b_dist = calculate_bfactor_distribution(primary_path)
+            b_dist = _summarize_bfactors(atoms)
         if geom is None:
             geom = compute_structural_geometry(atoms)
 
@@ -412,7 +479,7 @@ def build_dashboard_html(
 
     val_data = validate_structure(structure_path)
     atoms = parse_atoms_from_file(structure_path)
-    b_dist = calculate_bfactor_distribution(structure_path)
+    b_dist = _summarize_bfactors(atoms)
     geom = compute_structural_geometry(atoms)
     coord_content, was_truncated = _read_coordinate_snippet_with_status(structure_path)
     b64_png = get_base64_image(png_path)
@@ -435,8 +502,7 @@ def build_dashboard_html(
     datasets_json = _safe_json_for_script(datasets)
     coords_json = _safe_json_for_script(coord_content)
     filename_js = _safe_json_for_script(filename)
-    recipe_js = _safe_json_for_script(recipe)
-    path_js = _safe_json_for_script(safe_display_path)
+    cif_stop_prefixes_js = _safe_json_for_script(list(CIF_STOP_PREFIXES))
 
     esc_filename = html.escape(filename, quote=True)
     esc_recipe = html.escape(str(recipe), quote=True)
@@ -508,7 +574,6 @@ def build_dashboard_html(
       --border-color: #E7E5E4;
       --text-primary: #1C1917;
       --text-secondary: #787774;
-      --chart-grid: #E7E5E4;
     }}
 
     [data-theme="dark"] {{
@@ -518,7 +583,6 @@ def build_dashboard_html(
       --border-color: #292A30;
       --text-primary: #ECE8E2;
       --text-secondary: #9A9895;
-      --chart-grid: #292A30;
     }}
 
     * {{
@@ -839,11 +903,6 @@ def build_dashboard_html(
       width: 100%;
       height: 460px;
       display: block;
-    }}
-
-    #network-canvas,
-    #surface-canvas,
-    #raytrace-canvas {{
       cursor: grab;
     }}
 
@@ -851,24 +910,6 @@ def build_dashboard_html(
     #surface-canvas:active,
     #raytrace-canvas:active {{
       cursor: grabbing;
-    }}
-
-    .raytrace-frame {{
-      width: 100%;
-      height: 460px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 12px;
-      background-color: var(--bg-surface);
-    }}
-
-    .raytrace-frame img {{
-      max-width: 100%;
-      max-height: 100%;
-      object-fit: contain;
-      border-radius: 6px;
-      border: 1px solid var(--border-color);
     }}
 
     .viewport-hud {{
@@ -1458,8 +1499,7 @@ def build_dashboard_html(
     PALETTE.rose
   ];
 
-  const DEFAULT_RECIPE = {recipe_js};
-  const DEFAULT_STRUCTURE_PATH = {path_js};
+  const CIF_STOP_PREFIXES = {cif_stop_prefixes_js};
   const SESSION_DATASETS = JSON.parse(document.getElementById('session-datasets').textContent);
   let activeDatasetKey = {filename_js};
   if (SESSION_DATASETS[activeDatasetKey] && !SESSION_DATASETS[activeDatasetKey].raw) {{
@@ -1550,17 +1590,13 @@ def build_dashboard_html(
           headers.push(s);
           continue;
         }}
-        if (inLoop && (
-          s.startsWith('#') || s.startsWith('data_') || s.startsWith('save_') ||
-          s.startsWith('global_') || s.startsWith('stop_') || s.startsWith(';') ||
-          (s.startsWith('_') && !s.startsWith('_atom_site.'))
-        )) {{
+        if (inLoop && (CIF_STOP_PREFIXES.some(p => s.startsWith(p)) || s.startsWith('_'))) {{
           inLoop = false;
           headers = [];
           seenDataRow = false;
           continue;
         }}
-        if (inLoop && headers.length > 0) {{
+        if (inLoop) {{
           const tokens = s.split(/\\s+/);
           if (tokens.length >= headers.length) {{
             seenDataRow = true;
@@ -1681,12 +1717,11 @@ def build_dashboard_html(
     }}
 
     for (let i = 0; i < residues.length; i++) {{
-      for (let j = i + 1; j < residues.length; j++) {{
+      for (let j = i + 2; j < residues.length; j++) {{
         const dx = residues[i].x - residues[j].x;
         const dy = residues[i].y - residues[j].y;
         const dz = residues[i].z - residues[j].z;
-        const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (Math.abs(i - j) > 1 && d < 8.0) {{
+        if (dx * dx + dy * dy + dz * dz < 64.0) {{
           residues[i].contacts++;
           residues[j].contacts++;
         }}
@@ -3473,11 +3508,6 @@ def build_dashboard_html(
     }}
   }}
 
-  function apply3DmolStyle() {{
-    if (surfaceEngine) surfaceEngine.render();
-    if (raytraceEngine) raytraceEngine.render();
-  }}
-
   function renderActiveDataset() {{
     const ds = SESSION_DATASETS[activeDatasetKey];
     if (!ds) return;
@@ -3530,8 +3560,6 @@ def build_dashboard_html(
     document.getElementById('paramContacts').textContent = `${{geom.contacts}} pairs`;
     document.getElementById('paramConect').textContent = val.has_conect ? 'Present' : 'None';
 
-    document.getElementById('structure-coords').textContent = JSON.stringify(ds.raw);
-
     if (!networkEngine) {{
       networkEngine = new RelationshipNodeMapEngine(
         document.getElementById('network-canvas'),
@@ -3549,11 +3577,7 @@ def build_dashboard_html(
     if (!ds || !ds.residues) return;
     if (networkEngine) networkEngine.render();
     if (surfaceEngine) surfaceEngine.render();
-    if (raytraceEngine) {{
-      raytraceEngine.render();
-    }} else {{
-      renderRaytraceCanvas(ds.atoms, ds.residues);
-    }}
+    if (raytraceEngine) raytraceEngine.render();
     renderProfileChart(ds.residues);
     renderDistanceMatrix(ds.residues);
     populateResidueTable(ds.residues);
@@ -3666,10 +3690,6 @@ def build_dashboard_html(
       surfaceEngine.zoomBy(factor);
     }} else if (activeViewTab === 'raytrace' && raytraceEngine) {{
       raytraceEngine.zoomBy(factor);
-    }} else {{
-      if (networkEngine) networkEngine.zoomBy(factor);
-      if (surfaceEngine) surfaceEngine.zoomBy(factor);
-      if (raytraceEngine) raytraceEngine.zoomBy(factor);
     }}
   }}
 
@@ -3715,8 +3735,6 @@ def build_dashboard_html(
     if (raytraceEngine) raytraceEngine.resetCamera();
   }}
 
-  const resetView = resetCamera;
-
   function downloadRenderImage() {{
     const ds = SESSION_DATASETS[activeDatasetKey];
     const staticImg = document.getElementById('raytraceStaticImg');
@@ -3758,9 +3776,8 @@ def build_dashboard_html(
 
   function copyPyMolScript() {{
     const ds = SESSION_DATASETS[activeDatasetKey];
-    const recipeArg = ds ? ds.recipe : DEFAULT_RECIPE;
-    const pathArg = ds ? ds.path : DEFAULT_STRUCTURE_PATH;
-    const cmd = `uv run scripts/pymol_runner.py --recipe ${{recipeArg}} --structure ${{pathArg}}`;
+    if (!ds) return;
+    const cmd = `uv run scripts/pymol_runner.py --recipe ${{ds.recipe}} --structure ${{ds.path}}`;
     const btn = document.getElementById('copyCmdBtn');
     if (navigator.clipboard) {{
       navigator.clipboard.writeText(cmd).then(() => {{
@@ -3835,6 +3852,19 @@ def build_dashboard_html(
     return template
 
 
+def _require_nonempty_path(raw_value: str, flag_name: str) -> str:
+    if not raw_value or not raw_value.strip():
+        raise ValueError(f"{flag_name} path cannot be empty.")
+    return os.path.expanduser(raw_value)
+
+
+def _require_existing_file(raw_value: str, flag_name: str) -> str:
+    expanded = _require_nonempty_path(raw_value, flag_name)
+    if not os.path.isfile(expanded):
+        raise FileNotFoundError(f"{flag_name} file not found: {raw_value!r}")
+    return expanded
+
+
 def main():
     parser = argparse.ArgumentParser(description="Generate interactive dashboard for pymol-visualize skill.")
     parser.add_argument("--structure", required=True, help="Input coordinate structure file")
@@ -3846,47 +3876,27 @@ def main():
     args = parser.parse_args()
 
     try:
-        if not args.output or not args.output.strip():
-            raise ValueError("--output path cannot be empty.")
+        out_path = _require_nonempty_path(args.output, "--output")
 
         extra_metrics = None
         if args.metrics is not None:
-            if not args.metrics.strip():
-                raise ValueError("--metrics path cannot be empty.")
-            metrics_path = os.path.expanduser(args.metrics)
-            if not os.path.isfile(metrics_path):
-                raise FileNotFoundError(f"--metrics file not found: {args.metrics!r}")
+            metrics_path = _require_existing_file(args.metrics, "--metrics")
             with open(metrics_path, "r", encoding="utf-8") as f:
                 extra_metrics = json.load(f)
             if not isinstance(extra_metrics, dict):
                 raise ValueError("--metrics JSON must be an object.")
 
-        png_p = ""
-        if args.png is not None:
-            if not args.png.strip():
-                raise ValueError("--png path cannot be empty.")
-            expanded_png = os.path.expanduser(args.png)
-            if not os.path.isfile(expanded_png):
-                raise FileNotFoundError(f"--png file not found: {args.png!r}")
-            png_p = _to_repo_relative_path(expanded_png)
-
-        pse_p = ""
-        if args.pse is not None:
-            if not args.pse.strip():
-                raise ValueError("--pse path cannot be empty.")
-            pse_p = _to_repo_relative_path(args.pse)
-
-        struct_p = _to_repo_relative_path(args.structure)
+        png_path = _require_existing_file(args.png, "--png") if args.png is not None else ""
+        pse_path = _require_nonempty_path(args.pse, "--pse") if args.pse is not None else ""
 
         html_content = build_dashboard_html(
-            structure_path=struct_p,
-            png_path=png_p,
-            pse_path=pse_p,
+            structure_path=args.structure,
+            png_path=png_path,
+            pse_path=pse_path,
             recipe=args.recipe,
             extra_metrics=extra_metrics,
         )
 
-        out_path = os.path.expanduser(args.output)
         os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as f:
             f.write(html_content)

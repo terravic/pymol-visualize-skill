@@ -12,6 +12,26 @@ import os
 ASSETS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "assets"))
 
 
+def _format_pdb_atom(
+    record: str,
+    serial: int,
+    name: str,
+    resn: str,
+    chain: str,
+    resi: int,
+    x: float,
+    y: float,
+    z: float,
+    b_factor: float,
+    elem: str,
+    occupancy: float = 1.0,
+) -> str:
+    return (
+        f"{record:<6s}{serial:5d} {name:<4s} {resn:3s} {chain}{resi:4d}    "
+        f"{x:8.3f}{y:8.3f}{z:8.3f}  {occupancy:4.2f}{b_factor:6.2f}          {elem:>2s}\n"
+    )
+
+
 def generate_alpha_helix_coords(num_residues=12, start_resi=1, chain_id="A", b_factors=None):
     """
     Generates standard alpha-helix coordinates.
@@ -62,11 +82,7 @@ def generate_alpha_helix_coords(num_residues=12, start_resi=1, chain_id="A", b_f
         ]
 
         for name, elem, x, y, z in atoms:
-            line = (
-                f"ATOM  {atom_id:5d} {name:<4s} {resn:3s} {chain_id}{resi:4d}    "
-                f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00{b_fact:6.2f}          {elem:>2s}\n"
-            )
-            records.append(line)
+            records.append(_format_pdb_atom("ATOM", atom_id, name, resn, chain_id, resi, x, y, z, b_fact, elem))
             atom_id += 1
 
     return records, atom_id
@@ -121,11 +137,7 @@ def generate_beta_strand_coords(num_residues=8, start_resi=13, chain_id="A", b_f
         ]
 
         for name, elem, x, y, z in atoms:
-            line = (
-                f"ATOM  {atom_id:5d} {name:<4s} {resn:3s} {chain_id}{resi:4d}    "
-                f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00{b_fact:6.2f}          {elem:>2s}\n"
-            )
-            records.append(line)
+            records.append(_format_pdb_atom("ATOM", atom_id, name, resn, chain_id, resi, x, y, z, b_fact, elem))
             atom_id += 1
 
     return records, atom_id
@@ -139,11 +151,9 @@ def build_synthetic_monomer():
     - Residues 9-14: B-factor 70-90 (e.g. 78.0)
     - Residues 15-20: B-factor >= 90 (e.g. 96.0)
     """
-    # 12 helix residues
     helix_b = [42.0, 45.0, 48.0, 49.0, 55.0, 62.0, 68.0, 69.5, 75.0, 82.0, 88.0, 89.0]
     helix_lines, next_atom_id = generate_alpha_helix_coords(num_residues=12, start_resi=1, chain_id="A", b_factors=helix_b)
 
-    # 8 sheet residues
     sheet_b = [92.0, 94.0, 96.0, 98.0, 95.0, 93.0, 91.0, 90.5]
     sheet_lines, _ = generate_beta_strand_coords(num_residues=8, start_resi=13, chain_id="A", b_factors=sheet_b, start_atom_id=next_atom_id)
 
@@ -200,39 +210,24 @@ def build_synthetic_complex_cif():
     ]
 
     cif_atom_id = 1
-    # Chain A
-    for line in helix_a:
-        atom_name = line[12:16].strip()
-        comp_id = line[17:20].strip()
-        seq_id = line[22:26].strip()
-        x = float(line[30:38])
-        y = float(line[38:46])
-        z = float(line[46:54])
-        b = float(line[60:66])
-        elem = line[76:78].strip()
-        cif_line = (
-            f"ATOM {cif_atom_id} {elem} {atom_name} . {comp_id} A 1 {seq_id} "
-            f"{x:.3f} {y:.3f} {z:.3f} 1.00 {b:.2f} {seq_id} {comp_id} A {atom_name}\n"
-        )
-        lines.append(cif_line)
-        cif_atom_id += 1
-
-    # Chain B with spatial offset (x + 12.0)
-    for line in helix_b:
-        atom_name = line[12:16].strip()
-        comp_id = line[17:20].strip()
-        seq_id = line[22:26].strip()
-        x = float(line[30:38]) + 12.0
-        y = float(line[38:46]) + 2.0
-        z = float(line[46:54])
-        b = float(line[60:66])
-        elem = line[76:78].strip()
-        cif_line = (
-            f"ATOM {cif_atom_id} {elem} {atom_name} . {comp_id} B 2 {seq_id} "
-            f"{x:.3f} {y:.3f} {z:.3f} 1.00 {b:.2f} {seq_id} {comp_id} B {atom_name}\n"
-        )
-        lines.append(cif_line)
-        cif_atom_id += 1
+    for chain_lines, chain_id, entity_id, dx, dy in (
+        (helix_a, "A", 1, 0.0, 0.0),
+        (helix_b, "B", 2, 12.0, 2.0),
+    ):
+        for line in chain_lines:
+            atom_name = line[12:16].strip()
+            comp_id = line[17:20].strip()
+            seq_id = line[22:26].strip()
+            x = float(line[30:38]) + dx
+            y = float(line[38:46]) + dy
+            z = float(line[46:54])
+            b = float(line[60:66])
+            elem = line[76:78].strip()
+            lines.append(
+                f"ATOM {cif_atom_id} {elem} {atom_name} . {comp_id} {chain_id} {entity_id} {seq_id} "
+                f"{x:.3f} {y:.3f} {z:.3f} 1.00 {b:.2f} {seq_id} {comp_id} {chain_id} {atom_name}\n"
+            )
+            cif_atom_id += 1
 
     lines.append("#\n")
     path = os.path.join(ASSETS_DIR, "synthetic_complex.cif")
@@ -284,13 +279,12 @@ def build_synthetic_ligand_pocket():
     ligand_atoms = [
         ("HETATM", 25, "C1", "LIG", "A", 201, 0.100, -5.300, 3.200, 1.00, 30.00, "C"),
         ("HETATM", 26, "C2", "LIG", "A", 201, 0.450, -6.450, 2.300, 1.00, 30.00, "C"),
-        ("HETATM", 27, "O1", "LIG", "A", 201, 0.200, -4.100, 2.450, 1.00, 30.00, "O"), # ~2.8 A to NE2
+        ("HETATM", 27, "O1", "LIG", "A", 201, 0.200, -4.100, 2.450, 1.00, 30.00, "O"),  # ~1.16 A to HIS 57 NE2
         ("HETATM", 28, "N1", "LIG", "A", 201, -0.600, -5.450, 4.350, 1.00, 30.00, "N"),
         ("HETATM", 29, "C3", "LIG", "A", 201, -1.050, -4.250, 5.100, 1.00, 30.00, "C"),
-        ("HETATM", 30, "O2", "LIG", "A", 201, -0.550, -3.150, 4.750, 1.00, 30.00, "O"), # ~2.9 A to SER OG
+        ("HETATM", 30, "O2", "LIG", "A", 201, -0.550, -3.150, 4.750, 1.00, 30.00, "O"),  # ~3.67 A to SER 195 OG
     ]
 
-    # Water HOH 301
     water_atoms = [
         ("HETATM", 31, "O", "HOH", "A", 301, 2.500, -5.800, 3.500, 1.00, 35.00, "O"),
     ]
@@ -301,11 +295,7 @@ def build_synthetic_ligand_pocket():
     ]
 
     for grp, num, name, resn, chain, resi, x, y, z, occ, b, elem in protein_atoms + ligand_atoms + water_atoms:
-        line = (
-            f"{grp:<6s}{num:5d} {name:<4s} {resn:3s} {chain}{resi:4d}    "
-            f"{x:8.3f}{y:8.3f}{z:8.3f}  {occ:4.2f}{b:6.2f}          {elem:>2s}\n"
-        )
-        lines.append(line)
+        lines.append(_format_pdb_atom(grp, num, name, resn, chain, resi, x, y, z, b, elem, occupancy=occ))
 
     lines.append("CONECT   25   26   27   28                                                  \n")
     lines.append("CONECT   28   25   29                                                       \n")
@@ -323,7 +313,6 @@ def build_synthetic_nmr_ensemble():
     Builds a multi-model PDB (MODEL 1, MODEL 2) to test NMR ensemble handling.
     """
     model1_lines, _ = generate_alpha_helix_coords(num_residues=8, start_resi=1, chain_id="A", b_factors=[25.0] * 8)
-    # Model 2 has slightly displaced coordinates
     model2_lines, _ = generate_alpha_helix_coords(num_residues=8, start_resi=1, chain_id="A", b_factors=[35.0] * 8)
 
     lines = [
@@ -334,13 +323,11 @@ def build_synthetic_nmr_ensemble():
     lines.extend(model1_lines)
     lines.append("ENDMDL\n")
     lines.append("MODEL        2\n")
-    # Shift coordinates slightly for model 2
-    for l in model2_lines:
-        x = float(l[30:38]) + 0.3
-        y = float(l[38:46]) - 0.2
-        z = float(l[46:54]) + 0.1
-        line = l[:30] + f"{x:8.3f}{y:8.3f}{z:8.3f}" + l[54:]
-        lines.append(line)
+    for raw_line in model2_lines:
+        x = float(raw_line[30:38]) + 0.3
+        y = float(raw_line[38:46]) - 0.2
+        z = float(raw_line[46:54]) + 0.1
+        lines.append(raw_line[:30] + f"{x:8.3f}{y:8.3f}{z:8.3f}" + raw_line[54:])
     lines.append("ENDMDL\n")
     lines.append("END\n")
 
@@ -354,7 +341,6 @@ def build_synthetic_homolog():
     """
     Builds a homologous structure with slight conformational shifts for superposition testing.
     """
-    # 12 helix residues slightly rotated and translated
     helix_lines, next_atom_id = generate_alpha_helix_coords(
         num_residues=12, start_resi=1, chain_id="A", b_factors=[50.0] * 12
     )
@@ -365,16 +351,15 @@ def build_synthetic_homolog():
     transformed_lines = []
     cos_t = math.cos(0.08)
     sin_t = math.sin(0.08)
-    for l in helix_lines + sheet_lines:
-        x = float(l[30:38])
-        y = float(l[38:46])
-        z = float(l[46:54])
-        # Slight rotation around z and translation
+    for raw_line in helix_lines + sheet_lines:
+        x = float(raw_line[30:38])
+        y = float(raw_line[38:46])
+        z = float(raw_line[46:54])
+        # Slight rotation around z and translation across both segments
         nx = x * cos_t - y * sin_t + 0.4
         ny = x * sin_t + y * cos_t - 0.3
         nz = z + 0.2
-        line = l[:30] + f"{nx:8.3f}{ny:8.3f}{nz:8.3f}" + l[54:]
-        transformed_lines.append(line)
+        transformed_lines.append(raw_line[:30] + f"{nx:8.3f}{ny:8.3f}{nz:8.3f}" + raw_line[54:])
 
     header = (
         "HEADER    SYNTHETIC PROTEIN HOMOLOG               15-SEP-26   SYN4              \n",

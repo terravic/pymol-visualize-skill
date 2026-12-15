@@ -4,47 +4,21 @@ End-to-end system tests verifying CLI interfaces, subprocess isolation,
 and error-handling workflows for scripts/pymol_runner.py and scripts/validate_structure.py.
 """
 
-import gzip
 import json
 import os
-import subprocess
 import sys
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SCRIPTS_DIR = os.path.join(ROOT_DIR, "scripts")
 ASSETS_DIR = os.path.join(ROOT_DIR, "assets")
 
-PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
-
-def _clean_env() -> dict:
-    """Builds an isolated subprocess environment without ambient proxy leakage."""
-    env = {k: v for k, v in os.environ.items() if k not in PROXY_ENV_KEYS}
-    env["UV_OFFLINE"] = "1"
-    if sys.platform.startswith("linux"):
-        env.setdefault("PYOPENGL_PLATFORM", "osmesa")
-    return env
-
-
-def _run_cmd(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=_clean_env(),
-        timeout=timeout,
-        check=False,
-    )
-
-
-def test_cli_validate_structure_pdb():
+def test_cli_validate_structure_pdb(run_cli):
     """Verify validate_structure CLI successfully parses PDB file."""
     script = os.path.join(SCRIPTS_DIR, "validate_structure.py")
     pdb_path = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
 
-    proc = _run_cmd([sys.executable, script, pdb_path, "--json"])
+    proc = run_cli([sys.executable, script, pdb_path, "--json"])
     assert proc.returncode == 0
     data = json.loads(proc.stdout)
     assert data["valid"] is True
@@ -53,12 +27,12 @@ def test_cli_validate_structure_pdb():
     assert data["chains"] == ["A"]
 
 
-def test_cli_validate_structure_cif():
+def test_cli_validate_structure_cif(run_cli):
     """Verify validate_structure CLI successfully parses mmCIF file with multi-chain complex."""
     script = os.path.join(SCRIPTS_DIR, "validate_structure.py")
     cif_path = os.path.join(ASSETS_DIR, "synthetic_complex.cif")
 
-    proc = _run_cmd([sys.executable, script, cif_path, "--json"])
+    proc = run_cli([sys.executable, script, cif_path, "--json"])
     assert proc.returncode == 0
     data = json.loads(proc.stdout)
     assert data["valid"] is True
@@ -67,12 +41,12 @@ def test_cli_validate_structure_cif():
     assert data["chains"] == ["A", "B"]
 
 
-def test_cli_validate_structure_nmr_ensemble():
+def test_cli_validate_structure_nmr_ensemble(run_cli):
     """Verify validate_structure CLI detects multi-model NMR ensemble with model-1 atom parity."""
     script = os.path.join(SCRIPTS_DIR, "validate_structure.py")
     nmr_path = os.path.join(ASSETS_DIR, "synthetic_nmr_ensemble.pdb")
 
-    proc = _run_cmd([sys.executable, script, nmr_path, "--json"])
+    proc = run_cli([sys.executable, script, nmr_path, "--json"])
     assert proc.returncode == 0
     data = json.loads(proc.stdout)
     assert data["is_multi_state"] is True
@@ -80,26 +54,26 @@ def test_cli_validate_structure_nmr_ensemble():
     assert data["total_atoms"] == 40
 
 
-def test_cli_validate_structure_nonexistent_file():
+def test_cli_validate_structure_nonexistent_file(run_cli):
     """Verify validate_structure CLI exits non-zero on non-existent file."""
     script = os.path.join(SCRIPTS_DIR, "validate_structure.py")
-    proc = _run_cmd([sys.executable, script, "nonexistent.pdb"])
+    proc = run_cli([sys.executable, script, "nonexistent.pdb"])
     assert proc.returncode != 0
     assert "not found" in proc.stderr.lower()
 
 
-def test_cli_validate_structure_empty_file(tmp_path):
+def test_cli_validate_structure_empty_file(tmp_path, run_cli):
     """Verify validate_structure CLI exits non-zero on empty coordinate file."""
     empty_file = str(tmp_path / "empty.pdb")
     with open(empty_file, "w", encoding="utf-8"):
         pass
 
     script = os.path.join(SCRIPTS_DIR, "validate_structure.py")
-    proc = _run_cmd([sys.executable, script, empty_file])
+    proc = run_cli([sys.executable, script, empty_file])
     assert proc.returncode != 0
 
 
-def test_cli_pymol_runner_execution(tmp_path):
+def test_cli_pymol_runner_execution(tmp_path, run_cli):
     """Verify pymol_runner CLI renders recipe and generates PNG and PSE outputs."""
     script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
     pdb_path = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
@@ -114,7 +88,7 @@ def test_cli_pymol_runner_execution(tmp_path):
         "--out-pse", out_pse,
         "--json",
     ]
-    proc = _run_cmd(cmd)
+    proc = run_cli(cmd)
     assert proc.returncode == 0, f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
 
     data = json.loads(proc.stdout)
@@ -123,7 +97,7 @@ def test_cli_pymol_runner_execution(tmp_path):
     assert os.path.exists(out_pse)
 
 
-def test_cli_pymol_runner_script_generation(tmp_path):
+def test_cli_pymol_runner_script_generation(tmp_path, run_cli):
     """Verify pymol_runner generates valid standalone PEP 723 script and executes cleanly."""
     script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
     pdb_path = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
@@ -139,7 +113,7 @@ def test_cli_pymol_runner_script_generation(tmp_path):
         "--out-pse", out_pse,
         "--generate-script", out_script,
     ]
-    proc = _run_cmd(gen_cmd)
+    proc = run_cli(gen_cmd)
     assert proc.returncode == 0
     assert os.path.exists(out_script)
 
@@ -150,13 +124,13 @@ def test_cli_pymol_runner_script_generation(tmp_path):
     assert "cmd.quit()" in script_content
 
     # Execute generated standalone script using current PyMOL-equipped interpreter (offline)
-    run_proc = _run_cmd([sys.executable, out_script])
+    run_proc = run_cli([sys.executable, out_script])
     assert run_proc.returncode == 0, f"STDOUT: {run_proc.stdout}\nSTDERR: {run_proc.stderr}"
     assert os.path.exists(out_png)
     assert os.path.exists(out_pse)
 
 
-def test_cli_pymol_runner_missing_structure(tmp_path):
+def test_cli_pymol_runner_missing_structure(tmp_path, run_cli):
     """Verify pymol_runner returns non-zero error when structure is absent."""
     script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
     cmd = [
@@ -166,20 +140,18 @@ def test_cli_pymol_runner_missing_structure(tmp_path):
         "--out-png", str(tmp_path / "out.png"),
         "--out-pse", str(tmp_path / "out.pse"),
     ]
-    proc = _run_cmd(cmd)
+    proc = run_cli(cmd)
     assert proc.returncode != 0
 
 
-def test_cli_validate_structure_gzipped(tmp_path):
+def test_cli_validate_structure_gzipped(tmp_path, run_cli, write_gzip_copy):
     """Verify validate_structure CLI handles gzip-compressed (.pdb.gz) structures."""
     script = os.path.join(SCRIPTS_DIR, "validate_structure.py")
     src_pdb = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
     gz_pdb = str(tmp_path / "test_compressed.pdb.gz")
+    write_gzip_copy(src_pdb, gz_pdb)
 
-    with open(src_pdb, "rb") as f_in, gzip.open(gz_pdb, "wb") as f_out:
-        f_out.writelines(f_in)
-
-    proc = _run_cmd([sys.executable, script, gz_pdb, "--json"])
+    proc = run_cli([sys.executable, script, gz_pdb, "--json"])
     assert proc.returncode == 0
     data = json.loads(proc.stdout)
     assert data["valid"] is True
@@ -187,35 +159,33 @@ def test_cli_validate_structure_gzipped(tmp_path):
     assert data["total_atoms"] == 100
 
 
-def test_cli_validate_structure_ligand_detection():
+def test_cli_validate_structure_ligand_detection(run_cli):
     """Verify validate_structure CLI detects small-molecule organic ligands."""
     script = os.path.join(SCRIPTS_DIR, "validate_structure.py")
     pocket_path = os.path.join(ASSETS_DIR, "synthetic_ligand_pocket.pdb")
 
-    proc = _run_cmd([sys.executable, script, pocket_path, "--json"])
+    proc = run_cli([sys.executable, script, pocket_path, "--json"])
     assert proc.returncode == 0
     data = json.loads(proc.stdout)
     assert "LIG" in data["detected_ligands"]
 
 
-def test_cli_fetch_structure_invalid_id():
+def test_cli_fetch_structure_invalid_id(run_cli):
     """Verify fetch_structure CLI safely handles invalid PDB ID length."""
     script = os.path.join(SCRIPTS_DIR, "fetch_structure.py")
-    proc = _run_cmd([sys.executable, script, "--pdb", "TOO_LONG_PDB_ID"])
+    proc = run_cli([sys.executable, script, "--pdb", "TOO_LONG_PDB_ID"])
     assert proc.returncode != 0
     assert "Invalid PDB accession code" in proc.stderr or "Invalid PDB accession code" in proc.stdout
 
 
-def test_cli_pymol_runner_gzipped_input(tmp_path):
+def test_cli_pymol_runner_gzipped_input(tmp_path, run_cli, write_gzip_copy):
     """Verify pymol_runner executes cleanly when given gzip-compressed coordinates."""
     script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
     src_pdb = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
     gz_pdb = str(tmp_path / "monomer.pdb.gz")
     out_png = str(tmp_path / "gz_render.png")
     out_pse = str(tmp_path / "gz_session.pse")
-
-    with open(src_pdb, "rb") as f_in, gzip.open(gz_pdb, "wb") as f_out:
-        f_out.writelines(f_in)
+    write_gzip_copy(src_pdb, gz_pdb)
 
     cmd = [
         sys.executable, script,
@@ -225,13 +195,13 @@ def test_cli_pymol_runner_gzipped_input(tmp_path):
         "--out-pse", out_pse,
         "--json",
     ]
-    proc = _run_cmd(cmd)
+    proc = run_cli(cmd)
     assert proc.returncode == 0, f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
     assert os.path.exists(out_png)
     assert os.path.exists(out_pse)
 
 
-def test_cli_generate_dashboard(tmp_path):
+def test_cli_generate_dashboard(tmp_path, run_cli):
     """Verify generate_dashboard CLI produces a valid interactive HTML dashboard without synthetic fixture leakage."""
     script = os.path.join(SCRIPTS_DIR, "generate_dashboard.py")
     pdb_path = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
@@ -243,7 +213,7 @@ def test_cli_generate_dashboard(tmp_path):
         "--recipe", "secondary_structure",
         "--output", out_html,
     ]
-    proc = _run_cmd(cmd)
+    proc = run_cli(cmd)
     assert proc.returncode == 0, f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
     assert os.path.exists(out_html)
 
@@ -264,8 +234,7 @@ def test_cli_generate_dashboard(tmp_path):
 
 def test_prebuilt_ui_dashboard_exists():
     """Verify that ui/dashboard.html is pre-built cleanly without leaked workstation paths."""
-    repo_root = os.path.dirname(SCRIPTS_DIR)
-    ui_dashboard = os.path.join(repo_root, "ui", "dashboard.html")
+    ui_dashboard = os.path.join(ROOT_DIR, "ui", "dashboard.html")
     assert os.path.exists(ui_dashboard), "ui/dashboard.html must be pre-built in repository"
     with open(ui_dashboard, "r", encoding="utf-8") as f:
         content = f.read()
@@ -277,7 +246,7 @@ def test_prebuilt_ui_dashboard_exists():
     assert "structural_inspection" not in content
 
 
-def test_pymol_runner_dashboard_integration(tmp_path):
+def test_pymol_runner_dashboard_integration(tmp_path, run_cli):
     """Verify that pymol_runner generates dashboard when --dashboard is passed."""
     script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
     pdb_path = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
@@ -293,7 +262,7 @@ def test_pymol_runner_dashboard_integration(tmp_path):
         "--out-pse", out_pse,
         "--dashboard", out_dash,
     ]
-    proc = _run_cmd(cmd)
+    proc = run_cli(cmd)
     assert proc.returncode == 0, f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
     assert os.path.exists(out_dash)
     with open(out_dash, "r", encoding="utf-8") as f:

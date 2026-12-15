@@ -5,12 +5,10 @@ mmCIF/NMR/compressed parsing, CLI fail-closed semantics, and package importabili
 """
 
 import ast
-import gzip
 import importlib
 import json
 import os
 import re
-import subprocess
 import sys
 from unittest.mock import patch
 
@@ -25,31 +23,8 @@ if ROOT_DIR not in sys.path:
 
 from scripts import fetch_structure, generate_dashboard, pymol_runner, validate_structure  # noqa: E402
 
-PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
-
-def _clean_env() -> dict:
-    env = {k: v for k, v in os.environ.items() if k not in PROXY_ENV_KEYS}
-    env["UV_OFFLINE"] = "1"
-    if sys.platform.startswith("linux"):
-        env.setdefault("PYOPENGL_PLATFORM", "osmesa")
-    return env
-
-
-def _run_cli(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=_clean_env(),
-        timeout=timeout,
-        check=False,
-    )
-
-
-# --- Finding #10: Package importability ---
+# --- Package importability ---
 
 def test_scripts_package_imports():
     """All modules under scripts/ must be importable as package modules."""
@@ -63,7 +38,7 @@ def test_scripts_package_imports():
         assert mod is not None
 
 
-# --- Finding #1: PEP 723 code injection & Windows backslash path safety ---
+# --- PEP 723 code injection & Windows backslash path safety ---
 
 def test_pep723_injection_and_windows_paths(tmp_path):
     """Paths with quotes or Windows backslashes compile safely; unsafe selections fail closed."""
@@ -102,7 +77,7 @@ def test_pep723_injection_and_windows_paths(tmp_path):
             pymol_runner.generate_pep723_script("highlight_residues", bad_params, out_script)
 
 
-# --- Finding #2: All 16 SUPPORTED_RECIPES implemented & verified ---
+# --- All 16 SUPPORTED_RECIPES implemented & verified ---
 
 def test_all_16_recipes_generate_distinct_valid_scripts(tmp_path):
     """Every recipe in SUPPORTED_RECIPES compiles cleanly, checks count_atoms, and has no generic fallback."""
@@ -143,7 +118,7 @@ def test_all_16_recipes_generate_distinct_valid_scripts(tmp_path):
         with open(script_path, "r", encoding="utf-8") as f:
             src = f.read()
         compile(src, script_path, "exec")
-        assert "cmd.count_atoms(" in src, f"Missing Invariant 4 check in {recipe}"
+        assert "cmd.count_atoms(" in src, f"Missing non-zero atom count guard in {recipe}"
         assert expected_markers[recipe] in src, f"Missing recipe logic in {recipe}"
 
     with pytest.raises(ValueError, match="Unsupported recipe"):
@@ -166,8 +141,8 @@ def test_all_16_recipes_generate_distinct_valid_scripts(tmp_path):
         ("batch_rendering", "synthetic_monomer.pdb", []),
     ],
 )
-def test_pymol_runner_executes_all_previously_stub_recipes(recipe, asset_name, extra_args, tmp_path):
-    """End-to-end execution through pymol_runner.py for previously unimplemented recipes."""
+def test_pymol_runner_executes_all_previously_stub_recipes(recipe, asset_name, extra_args, tmp_path, run_cli):
+    """End-to-end execution through pymol_runner.py across recipe catalog entries."""
     script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
     out_png = str(tmp_path / f"{recipe}.png")
     out_pse = str(tmp_path / f"{recipe}.pse")
@@ -180,7 +155,7 @@ def test_pymol_runner_executes_all_previously_stub_recipes(recipe, asset_name, e
         "--json",
         *extra_args,
     ]
-    proc = _run_cli(cmd)
+    proc = run_cli(cmd)
     assert proc.returncode == 0, f"recipe={recipe}\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
     payload = json.loads(proc.stdout)
     assert payload["success"] is True
@@ -188,12 +163,12 @@ def test_pymol_runner_executes_all_previously_stub_recipes(recipe, asset_name, e
     assert os.path.isfile(out_pse) and os.path.getsize(out_pse) > 0
 
 
-def test_pymol_runner_session_modify_and_empty_selection_fail_closed(tmp_path):
+def test_pymol_runner_session_modify_and_empty_selection_fail_closed(tmp_path, run_cli):
     """Verify session_modify runs end-to-end on a .pse file and empty highlight/pocket selections fail closed."""
     script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
     init_png = str(tmp_path / "init.png")
     init_pse = str(tmp_path / "init.pse")
-    proc1 = _run_cli([
+    proc1 = run_cli([
         sys.executable, script,
         "--recipe", "secondary_structure",
         "--structure", os.path.join(ASSETS_DIR, "synthetic_monomer.pdb"),
@@ -205,7 +180,7 @@ def test_pymol_runner_session_modify_and_empty_selection_fail_closed(tmp_path):
 
     mod_png = str(tmp_path / "mod.png")
     mod_pse = str(tmp_path / "mod.pse")
-    proc2 = _run_cli([
+    proc2 = run_cli([
         sys.executable, script,
         "--recipe", "session_modify",
         "--structure", init_pse,
@@ -218,7 +193,7 @@ def test_pymol_runner_session_modify_and_empty_selection_fail_closed(tmp_path):
     assert os.path.isfile(mod_pse) and os.path.getsize(mod_pse) > 0
 
     # Nonexistent residue in highlight_residues must fail closed with non-zero exit
-    proc_bad = _run_cli([
+    proc_bad = run_cli([
         sys.executable, script,
         "--recipe", "highlight_residues",
         "--structure", os.path.join(ASSETS_DIR, "synthetic_monomer.pdb"),
@@ -231,7 +206,7 @@ def test_pymol_runner_session_modify_and_empty_selection_fail_closed(tmp_path):
     assert json.loads(proc_bad.stdout)["success"] is False
 
 
-# --- Finding #3 & #13A: fetch_structure validation, path traversal, atomic cleanup, bounded reads ---
+# --- fetch_structure validation, path traversal, atomic cleanup, bounded reads ---
 
 @pytest.mark.parametrize("bad_pdb", ["", "../a", "a/b1", "?x=1", "0ABC", "1UBQ2"])
 def test_fetch_rcsb_rejects_invalid_and_traversal_ids(bad_pdb, tmp_path):
@@ -250,9 +225,9 @@ def test_fetch_alphafold_rejects_invalid_format(tmp_path):
         fetch_structure.fetch_alphafold_db("P04637", str(tmp_path), file_format="../evil")
 
 
-def test_fetch_cli_empty_pdb_flag_does_not_crash_with_attribute_error():
+def test_fetch_cli_empty_pdb_flag_does_not_crash_with_attribute_error(run_cli):
     script = os.path.join(SCRIPTS_DIR, "fetch_structure.py")
-    proc = _run_cli([sys.executable, script, "--pdb", ""])
+    proc = run_cli([sys.executable, script, "--pdb", ""])
     assert proc.returncode != 0
     assert "Invalid PDB accession code" in proc.stderr
     assert "AttributeError" not in proc.stderr
@@ -296,7 +271,7 @@ def test_fetch_bounded_download_and_timeout_cleanup(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-# --- Finding #4: resolve_coordinate_input classification ---
+# --- resolve_coordinate_input classification ---
 
 def test_resolve_coordinate_input_never_misclassifies_local_paths():
     with (
@@ -312,19 +287,21 @@ def test_resolve_coordinate_input_never_misclassifies_local_paths():
         mock_af.return_value = "data/structures/AF-A0A024RBG1-F1-model_v4.pdb"
         assert pymol_runner.resolve_coordinate_input("A0A024RBG1").endswith("AF-A0A024RBG1-F1-model_v4.pdb")
         mock_af.assert_called_once()
+        assert mock_af.call_args.args[0] == "A0A024RBG1"
 
         mock_pdb.return_value = "data/structures/1ubq.cif"
         assert pymol_runner.resolve_coordinate_input("1UBQ").endswith("1ubq.cif")
         mock_pdb.assert_called_once()
+        assert mock_pdb.call_args.args[0] == "1UBQ"
 
 
-# --- Finding #5: --json exit code, pure stdout, and --dashboard "" fail-closed ---
+# --- --json exit code, pure stdout, and --dashboard "" fail-closed ---
 
-def test_pymol_runner_json_error_exits_nonzero_and_dashboard_json_is_pure(tmp_path):
+def test_pymol_runner_json_error_exits_nonzero_and_dashboard_json_is_pure(tmp_path, run_cli):
     script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
 
     # Failure under --json MUST exit non-zero and emit valid JSON
-    proc_fail = _run_cli([
+    proc_fail = run_cli([
         sys.executable, script,
         "--structure", str(tmp_path / "does_not_exist.pdb"),
         "--out-png", str(tmp_path / "x.png"),
@@ -336,7 +313,7 @@ def test_pymol_runner_json_error_exits_nonzero_and_dashboard_json_is_pure(tmp_pa
     assert err_payload["success"] is False
 
     # Empty --dashboard "" MUST fail closed
-    proc_empty_dash = _run_cli([
+    proc_empty_dash = run_cli([
         sys.executable, script,
         "--structure", os.path.join(ASSETS_DIR, "synthetic_monomer.pdb"),
         "--dashboard", "",
@@ -345,7 +322,7 @@ def test_pymol_runner_json_error_exits_nonzero_and_dashboard_json_is_pure(tmp_pa
 
     # --json + --dashboard MUST emit pure JSON without plain-text prefix
     out_dash = str(tmp_path / "combo_dash.html")
-    proc_combo = _run_cli([
+    proc_combo = run_cli([
         sys.executable, script,
         "--recipe", "secondary_structure",
         "--structure", os.path.join(ASSETS_DIR, "synthetic_monomer.pdb"),
@@ -361,7 +338,7 @@ def test_pymol_runner_json_error_exits_nonzero_and_dashboard_json_is_pure(tmp_pa
     assert os.path.isfile(out_dash)
 
 
-# --- Finding #6 & #7: Stored XSS / </script> breakout escaping & OSS hygiene ---
+# --- Stored XSS / </script> breakout escaping & OSS hygiene ---
 
 def test_dashboard_escapes_script_breakout_and_xss_filenames(tmp_path):
     evil_pdb = tmp_path / "xss'test<img src=x>.pdb"
@@ -404,7 +381,7 @@ def test_dashboard_escapes_script_breakout_and_xss_filenames(tmp_path):
     assert list(ds_obj.keys()) == [evil_pdb.name]
 
 
-# --- Finding #8 & #13B: mmCIF loop termination, B="?", NMR parity, .PDB.GZ, dirs, HETATM chains, icodes ---
+# --- mmCIF loop termination, B="?", NMR parity, .PDB.GZ, dirs, HETATM chains, icodes ---
 
 def test_mmcif_loop_termination_missing_bfactor_and_multimodel_parity(tmp_path):
     cif_file = tmp_path / "edge_case.cif"
@@ -455,12 +432,11 @@ def test_mmcif_loop_termination_missing_bfactor_and_multimodel_parity(tmp_path):
     assert atoms[2]["ss"] == "HETATM"
 
 
-def test_uppercase_gz_nmr_parity_directory_hetatm_chain_and_icodes(tmp_path):
+def test_uppercase_gz_nmr_parity_directory_hetatm_chain_and_icodes(tmp_path, write_gzip_copy):
     # Uppercase .PDB.GZ
     src_pdb = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
     upper_gz = tmp_path / "UPPER.PDB.GZ"
-    with open(src_pdb, "rb") as f_in, gzip.open(upper_gz, "wb") as f_out:
-        f_out.writelines(f_in)
+    write_gzip_copy(src_pdb, upper_gz)
     val_gz = validate_structure.validate_structure(str(upper_gz))
     assert val_gz["is_compressed"] is True
     assert val_gz["total_atoms"] == 100
@@ -491,41 +467,41 @@ def test_uppercase_gz_nmr_parity_directory_hetatm_chain_and_icodes(tmp_path):
     assert val_het["detected_ligands"] == ["LIG"]
 
 
-# --- Finding #9: generate_dashboard fail-closed CLI flags & metric validation ---
+# --- generate_dashboard fail-closed CLI flags & metric validation ---
 
-def test_generate_dashboard_cli_fail_closed_flags_and_metrics(tmp_path):
+def test_generate_dashboard_cli_fail_closed_flags_and_metrics(tmp_path, run_cli):
     script = os.path.join(SCRIPTS_DIR, "generate_dashboard.py")
     pdb_path = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
     out_html = str(tmp_path / "dash.html")
 
     # Missing --metrics file fails closed
-    p_missing = _run_cli([sys.executable, script, "--structure", pdb_path, "--metrics", str(tmp_path / "nope.json"), "--output", out_html])
+    p_missing = run_cli([sys.executable, script, "--structure", pdb_path, "--metrics", str(tmp_path / "nope.json"), "--output", out_html])
     assert p_missing.returncode != 0
 
     # Empty --metrics "" fails closed
-    p_empty = _run_cli([sys.executable, script, "--structure", pdb_path, "--metrics", "", "--output", out_html])
+    p_empty = run_cli([sys.executable, script, "--structure", pdb_path, "--metrics", "", "--output", out_html])
     assert p_empty.returncode != 0
 
     # Non-object JSON array fails closed without AttributeError
     arr_metrics = tmp_path / "arr.json"
     arr_metrics.write_text("[1, 2, 3]", encoding="utf-8")
-    p_arr = _run_cli([sys.executable, script, "--structure", pdb_path, "--metrics", str(arr_metrics), "--output", out_html])
+    p_arr = run_cli([sys.executable, script, "--structure", pdb_path, "--metrics", str(arr_metrics), "--output", out_html])
     assert p_arr.returncode != 0
     assert "AttributeError" not in p_arr.stderr
 
     # String numeric metrics succeed cleanly
     str_metrics = tmp_path / "str_nums.json"
     str_metrics.write_text('{"rmsd": "0.42", "distance": "3.14"}', encoding="utf-8")
-    p_ok = _run_cli([sys.executable, script, "--structure", pdb_path, "--metrics", str(str_metrics), "--output", out_html])
+    p_ok = run_cli([sys.executable, script, "--structure", pdb_path, "--metrics", str(str_metrics), "--output", out_html])
     assert p_ok.returncode == 0, p_ok.stderr
-    html_text = open(out_html, encoding="utf-8").read()
+    html_text = (tmp_path / "dash.html").read_text(encoding="utf-8")
     assert "0.420" in html_text
     assert "3.140" in html_text
 
     # Missing --png fails closed
-    p_png = _run_cli([sys.executable, script, "--structure", pdb_path, "--png", str(tmp_path / "missing.png"), "--output", out_html])
+    p_png = run_cli([sys.executable, script, "--structure", pdb_path, "--png", str(tmp_path / "missing.png"), "--output", out_html])
     assert p_png.returncode != 0
 
     # Empty --output "" fails closed
-    p_out = _run_cli([sys.executable, script, "--structure", pdb_path, "--output", ""])
+    p_out = run_cli([sys.executable, script, "--structure", pdb_path, "--output", ""])
     assert p_out.returncode != 0

@@ -5,13 +5,13 @@ Smoke tests verifying engine initialization, license compliance, and synthetic a
 
 import os
 import sys
-import pytest
+
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 
 def test_license_file_exists():
     """Verify compliance protocol license notice file exists and contains official URL."""
-    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    license_path = os.path.join(root_dir, ".licenses", "pymol_LICENSE.txt")
+    license_path = os.path.join(ROOT_DIR, ".licenses", "pymol_LICENSE.txt")
     assert os.path.exists(license_path), "License notice file .licenses/pymol_LICENSE.txt missing"
 
     with open(license_path, "r", encoding="utf-8") as f:
@@ -22,8 +22,7 @@ def test_license_file_exists():
 
 def test_apache_license_file_exists():
     """Verify Apache License 2.0 file exists in root directory."""
-    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    license_path = os.path.join(root_dir, "LICENSE")
+    license_path = os.path.join(ROOT_DIR, "LICENSE")
     assert os.path.exists(license_path), "LICENSE file in project root missing"
 
     with open(license_path, "r", encoding="utf-8") as f:
@@ -61,8 +60,7 @@ def test_synthetic_assets_exist(synthetic_monomer_path, synthetic_complex_cif_pa
 
 def test_readme_image_asset_exists():
     """Verify README workflow diagram image exists and has valid PNG header."""
-    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    img_path = os.path.join(root_dir, "assets", "skill_workflow_diagram.png")
+    img_path = os.path.join(ROOT_DIR, "assets", "skill_workflow_diagram.png")
     assert os.path.exists(img_path), "README workflow diagram missing from assets directory"
     assert os.path.getsize(img_path) > 0, "Workflow diagram image file is empty"
     with open(img_path, "rb") as f:
@@ -73,8 +71,7 @@ def test_readme_image_asset_exists():
 
 def test_skill_directory_and_manifest_structure():
     """Verify skills/pymol-visualize directory, SKILL.md, and references exist."""
-    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    skill_dir = os.path.join(root_dir, "skills", "pymol-visualize")
+    skill_dir = os.path.join(ROOT_DIR, "skills", "pymol-visualize")
     assert os.path.isdir(skill_dir), "skills/pymol-visualize directory missing"
 
     skill_md = os.path.join(skill_dir, "SKILL.md")
@@ -90,8 +87,7 @@ def test_skill_directory_and_manifest_structure():
 
 def test_pytest_ini_exists():
     """Verify pytest.ini exists and configures warning filters."""
-    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    ini_path = os.path.join(root_dir, "pytest.ini")
+    ini_path = os.path.join(ROOT_DIR, "pytest.ini")
     assert os.path.exists(ini_path), "pytest.ini missing from root directory"
     with open(ini_path, "r", encoding="utf-8") as f:
         content = f.read()

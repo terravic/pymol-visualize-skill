@@ -29,7 +29,6 @@
       --border-color: #E7E5E4;
       --text-primary: #1C1917;
       --text-secondary: #787774;
-      --chart-grid: #E7E5E4;
     }
 
     [data-theme="dark"] {
@@ -39,7 +38,6 @@
       --border-color: #292A30;
       --text-primary: #ECE8E2;
       --text-secondary: #9A9895;
-      --chart-grid: #292A30;
     }
 
     * {
@@ -360,11 +358,6 @@
       width: 100%;
       height: 460px;
       display: block;
-    }
-
-    #network-canvas,
-    #surface-canvas,
-    #raytrace-canvas {
       cursor: grab;
     }
 
@@ -372,24 +365,6 @@
     #surface-canvas:active,
     #raytrace-canvas:active {
       cursor: grabbing;
-    }
-
-    .raytrace-frame {
-      width: 100%;
-      height: 460px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 12px;
-      background-color: var(--bg-surface);
-    }
-
-    .raytrace-frame img {
-      max-width: 100%;
-      max-height: 100%;
-      object-fit: contain;
-      border-radius: 6px;
-      border: 1px solid var(--border-color);
     }
 
     .viewport-hud {
@@ -979,8 +954,7 @@
     PALETTE.rose
   ];
 
-  const DEFAULT_RECIPE = "secondary_structure";
-  const DEFAULT_STRUCTURE_PATH = "assets/synthetic_monomer.pdb";
+  const CIF_STOP_PREFIXES = ["#","data_","save_","global_","stop_",";"];
   const SESSION_DATASETS = JSON.parse(document.getElementById('session-datasets').textContent);
   let activeDatasetKey = "synthetic_monomer.pdb";
   if (SESSION_DATASETS[activeDatasetKey] && !SESSION_DATASETS[activeDatasetKey].raw) {
@@ -1071,17 +1045,13 @@
           headers.push(s);
           continue;
         }
-        if (inLoop && (
-          s.startsWith('#') || s.startsWith('data_') || s.startsWith('save_') ||
-          s.startsWith('global_') || s.startsWith('stop_') || s.startsWith(';') ||
-          (s.startsWith('_') && !s.startsWith('_atom_site.'))
-        )) {
+        if (inLoop && (CIF_STOP_PREFIXES.some(p => s.startsWith(p)) || s.startsWith('_'))) {
           inLoop = false;
           headers = [];
           seenDataRow = false;
           continue;
         }
-        if (inLoop && headers.length > 0) {
+        if (inLoop) {
           const tokens = s.split(/\s+/);
           if (tokens.length >= headers.length) {
             seenDataRow = true;
@@ -1202,12 +1172,11 @@
     }
 
     for (let i = 0; i < residues.length; i++) {
-      for (let j = i + 1; j < residues.length; j++) {
+      for (let j = i + 2; j < residues.length; j++) {
         const dx = residues[i].x - residues[j].x;
         const dy = residues[i].y - residues[j].y;
         const dz = residues[i].z - residues[j].z;
-        const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (Math.abs(i - j) > 1 && d < 8.0) {
+        if (dx * dx + dy * dy + dz * dz < 64.0) {
           residues[i].contacts++;
           residues[j].contacts++;
         }
@@ -2994,11 +2963,6 @@
     }
   }
 
-  function apply3DmolStyle() {
-    if (surfaceEngine) surfaceEngine.render();
-    if (raytraceEngine) raytraceEngine.render();
-  }
-
   function renderActiveDataset() {
     const ds = SESSION_DATASETS[activeDatasetKey];
     if (!ds) return;
@@ -3051,8 +3015,6 @@
     document.getElementById('paramContacts').textContent = `${geom.contacts} pairs`;
     document.getElementById('paramConect').textContent = val.has_conect ? 'Present' : 'None';
 
-    document.getElementById('structure-coords').textContent = JSON.stringify(ds.raw);
-
     if (!networkEngine) {
       networkEngine = new RelationshipNodeMapEngine(
         document.getElementById('network-canvas'),
@@ -3070,11 +3032,7 @@
     if (!ds || !ds.residues) return;
     if (networkEngine) networkEngine.render();
     if (surfaceEngine) surfaceEngine.render();
-    if (raytraceEngine) {
-      raytraceEngine.render();
-    } else {
-      renderRaytraceCanvas(ds.atoms, ds.residues);
-    }
+    if (raytraceEngine) raytraceEngine.render();
     renderProfileChart(ds.residues);
     renderDistanceMatrix(ds.residues);
     populateResidueTable(ds.residues);
@@ -3187,10 +3145,6 @@
       surfaceEngine.zoomBy(factor);
     } else if (activeViewTab === 'raytrace' && raytraceEngine) {
       raytraceEngine.zoomBy(factor);
-    } else {
-      if (networkEngine) networkEngine.zoomBy(factor);
-      if (surfaceEngine) surfaceEngine.zoomBy(factor);
-      if (raytraceEngine) raytraceEngine.zoomBy(factor);
     }
   }
 
@@ -3236,8 +3190,6 @@
     if (raytraceEngine) raytraceEngine.resetCamera();
   }
 
-  const resetView = resetCamera;
-
   function downloadRenderImage() {
     const ds = SESSION_DATASETS[activeDatasetKey];
     const staticImg = document.getElementById('raytraceStaticImg');
@@ -3279,9 +3231,8 @@
 
   function copyPyMolScript() {
     const ds = SESSION_DATASETS[activeDatasetKey];
-    const recipeArg = ds ? ds.recipe : DEFAULT_RECIPE;
-    const pathArg = ds ? ds.path : DEFAULT_STRUCTURE_PATH;
-    const cmd = `uv run scripts/pymol_runner.py --recipe ${recipeArg} --structure ${pathArg}`;
+    if (!ds) return;
+    const cmd = `uv run scripts/pymol_runner.py --recipe ${ds.recipe} --structure ${ds.path}`;
     const btn = document.getElementById('copyCmdBtn');
     if (navigator.clipboard) {
       navigator.clipboard.writeText(cmd).then(() => {

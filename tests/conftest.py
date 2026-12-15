@@ -3,7 +3,10 @@ pytest configuration and shared fixtures for PyMOL testing.
 Enforces OSMesa headless environment and provides synthetic test assets.
 """
 
+import gzip
 import os
+import shutil
+import subprocess
 import sys
 import pytest
 
@@ -13,6 +16,16 @@ if sys.platform.startswith("linux"):
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ASSETS_DIR = os.path.join(ROOT_DIR, "assets")
+PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+
+
+def _clean_env() -> dict:
+    """Builds an isolated subprocess environment without ambient proxy leakage."""
+    env = {k: v for k, v in os.environ.items() if k not in PROXY_ENV_KEYS}
+    env["UV_OFFLINE"] = "1"
+    if sys.platform.startswith("linux"):
+        env.setdefault("PYOPENGL_PLATFORM", "osmesa")
+    return env
 
 
 @pytest.fixture(scope="session")
@@ -24,7 +37,7 @@ def pymol_cmd():
     import pymol
     pymol.pymol_argv = ["pymol", "-cq"]
     pymol.finish_launching()
-    from pymol import cmd, util
+    from pymol import cmd
 
     yield cmd
 
@@ -35,13 +48,43 @@ def pymol_cmd():
 
 
 @pytest.fixture(autouse=True)
-def clean_pymol_session(pymol_cmd):
+def clean_pymol_session(request):
     """
-    Autouse fixture that resets the PyMOL session between tests to ensure test isolation.
+    Resets the shared PyMOL session around tests that explicitly request `pymol_cmd`.
     """
-    pymol_cmd.reinitialize()
+    if "pymol_cmd" not in request.fixturenames:
+        yield
+        return
+    cmd = request.getfixturevalue("pymol_cmd")
+    cmd.reinitialize()
     yield
-    pymol_cmd.delete("all")
+    cmd.delete("all")
+
+
+@pytest.fixture
+def run_cli():
+    """Executes a CLI command in an isolated subprocess without ambient proxy variables."""
+    def _runner(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_clean_env(),
+            timeout=timeout,
+            check=False,
+        )
+    return _runner
+
+
+@pytest.fixture
+def write_gzip_copy():
+    """Compresses src into dst using streaming stdlib copyfileobj."""
+    def _writer(src: str, dst) -> None:
+        with open(src, "rb") as f_in, gzip.open(dst, "wb") as f_out:
+            shutil.copyfileobj(f_in, f_out)
+    return _writer
 
 
 @pytest.fixture
