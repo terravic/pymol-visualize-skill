@@ -10,18 +10,37 @@ prior to heavy rendering or visualization workflows.
 import argparse
 import gzip
 import json
-import logging
 import os
 import stat
 import sys
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("validate_structure")
+from typing import NamedTuple
 
 
-WATER_RESNS = {"HOH", "WAT", "H2O", "DOD"}
+WATER_RESNS = frozenset({"HOH", "WAT", "H2O", "DOD"})
 CIF_STOP_PREFIXES = ("#", "data_", "save_", "global_", "stop_", ";")
 CIF_MISSING_VALUES = frozenset({"", ".", "?"})
+_CIF_STOP_LEAD_CHARS = frozenset({"#", ";", "_"})
+
+
+class _CifColumns(NamedTuple):
+    group: int
+    asym: int
+    seq: int
+    icode: int
+    comp: int
+    model: int
+
+
+def normalize_cwd_relative_path(path_str: str, *, basename_if_outside: bool = False) -> str:
+    """Returns a CWD-relative path when inside CWD, otherwise the expanded path or basename."""
+    expanded = os.path.abspath(os.path.expanduser(path_str))
+    cwd = os.path.abspath(os.getcwd())
+    try:
+        if os.path.commonpath([expanded, cwd]) == cwd:
+            return os.path.relpath(expanded, cwd)
+    except ValueError:
+        pass
+    return os.path.basename(expanded) if basename_if_outside else expanded
 
 
 def _open_coordinate_file(file_path: str):
@@ -72,54 +91,67 @@ def _build_validation_result(
     }
 
 
-def _iter_cif_atom_site_rows(file_path: str):
+def _iter_cif_rows_from_lines(lines):
     """Yields (col_index, tokens) for each data row inside mmCIF _atom_site loops."""
     headers: list[str] = []
     col_index: dict[str, int] | None = None
 
+    for line in lines:
+        tokens = line.split()
+        if not tokens:
+            continue
+
+        first = tokens[0]
+        if first == "loop_":
+            headers = []
+            col_index = None
+            continue
+
+        if first.startswith("_atom_site."):
+            if col_index is not None:
+                headers = []
+                col_index = None
+            headers.append(first)
+            continue
+
+        if not headers:
+            continue
+
+        if first[0] in _CIF_STOP_LEAD_CHARS or first.startswith(CIF_STOP_PREFIXES):
+            headers = []
+            col_index = None
+            continue
+
+        if len(tokens) < len(headers):
+            continue
+
+        if col_index is None:
+            col_index = {h: idx for idx, h in enumerate(headers)}
+        yield col_index, tokens
+
+
+def _iter_cif_atom_site_rows(file_path: str):
+    """Yields (col_index, tokens) for each data row inside mmCIF _atom_site loops."""
     with _open_coordinate_file(file_path) as f:
-        for line in f:
-            stripped = line.strip()
-            if not stripped:
-                continue
-
-            if stripped == "loop_":
-                headers = []
-                col_index = None
-                continue
-
-            if stripped.startswith("_atom_site."):
-                if col_index is not None:
-                    headers = []
-                    col_index = None
-                headers.append(stripped)
-                continue
-
-            if not headers:
-                continue
-
-            if stripped.startswith(CIF_STOP_PREFIXES) or stripped.startswith("_"):
-                headers = []
-                col_index = None
-                continue
-
-            tokens = stripped.split()
-            if len(tokens) < len(headers):
-                continue
-
-            if col_index is None:
-                col_index = {h: idx for idx, h in enumerate(headers)}
-            yield col_index, tokens
+        yield from _iter_cif_rows_from_lines(f)
 
 
-def _is_cif_file(file_path: str) -> bool:
+def _format_from_extension(file_path: str) -> str | None:
+    """Returns 'mmCIF' or 'PDB' from filename extension, or None when sniffing is needed."""
     expanded_path = os.path.expanduser(file_path)
     clean_path = expanded_path[:-3] if expanded_path.lower().endswith(".gz") else expanded_path
     ext = os.path.splitext(clean_path)[1].lower()
     if ext in {".cif", ".mmcif"}:
-        return True
+        return "mmCIF"
     if ext in {".pdb", ".ent"}:
-        return False
+        return "PDB"
+    return None
+
+
+def _is_cif_file(file_path: str) -> bool:
+    by_ext = _format_from_extension(file_path)
+    if by_ext is not None:
+        return by_ext == "mmCIF"
     # Sniff leading bytes for extensionless or non-standard filenames
     with _open_coordinate_file(file_path) as f:
         first_chunk = f.read(1024)
@@ -129,34 +161,43 @@ def _is_cif_file(file_path: str) -> bool:
 def inspect_pdb_content(file_path: str) -> dict:
     polymer_atoms = 0
     hetero_atoms = 0
-    chains = set()
-    residues = set()
-    ligands = set()
+    chains: set[str] = set()
+    residues: set[tuple[str, str]] = set()
+    ligands: set[str] = set()
     model_count = 0
     has_conect = False
+    last_chain = None
+    last_res = None
 
     with _open_coordinate_file(file_path) as f:
         for line in f:
             record = line[:6].strip()
             if record == "MODEL":
                 model_count += 1
-            elif record == "ATOM" and model_count <= 1:
-                polymer_atoms += 1
-                chain_id = line[21:22].strip() or "_"
-                resi = line[22:27].strip()
-                chains.add(chain_id)
-                residues.add((chain_id, resi))
-            elif record == "HETATM" and model_count <= 1:
-                hetero_atoms += 1
-                chain_id = line[21:22].strip() or "_"
-                resi = line[22:27].strip()
-                resn = line[17:20].strip()
-                chains.add(chain_id)
-                if resn and resn not in WATER_RESNS:
-                    ligands.add(resn)
-                    residues.add((chain_id, resi))
             elif record == "CONECT":
                 has_conect = True
+            elif (record == "ATOM" or record == "HETATM") and model_count <= 1:
+                chain_id = line[21:22].strip() or "_"
+                # Columns 23-27 include the PDB insertion code (col 27) to distinguish residues like 10A/10B.
+                resi = line[22:27].strip()
+                if chain_id != last_chain:
+                    chains.add(chain_id)
+                    last_chain = chain_id
+                if record == "ATOM":
+                    polymer_atoms += 1
+                    res_key = (chain_id, resi)
+                    if res_key != last_res:
+                        residues.add(res_key)
+                        last_res = res_key
+                else:
+                    hetero_atoms += 1
+                    resn = line[17:20].strip()
+                    if resn and resn not in WATER_RESNS:
+                        ligands.add(resn)
+                        res_key = (chain_id, resi)
+                        if res_key != last_res:
+                            residues.add(res_key)
+                            last_res = res_key
 
     if polymer_atoms + hetero_atoms == 0:
         raise ValueError(f"No ATOM or HETATM records found in PDB file: {file_path}")
@@ -166,60 +207,74 @@ def inspect_pdb_content(file_path: str) -> dict:
     )
 
 
-def _resolve_cif_columns(col: dict[str, int]) -> tuple[int, int, int, int, int, int]:
-    return (
-        col.get("_atom_site.group_PDB", -1),
-        col.get("_atom_site.auth_asym_id", col.get("_atom_site.label_asym_id", -1)),
-        col.get("_atom_site.auth_seq_id", col.get("_atom_site.label_seq_id", -1)),
-        col.get("_atom_site.pdbx_PDB_ins_code", -1),
-        col.get("_atom_site.auth_comp_id", col.get("_atom_site.label_comp_id", -1)),
-        col.get("_atom_site.pdbx_PDB_model_num", -1),
+def _resolve_cif_columns(col: dict[str, int]) -> _CifColumns:
+    return _CifColumns(
+        group=col.get("_atom_site.group_PDB", -1),
+        asym=col.get("_atom_site.auth_asym_id", col.get("_atom_site.label_asym_id", -1)),
+        seq=col.get("_atom_site.auth_seq_id", col.get("_atom_site.label_seq_id", -1)),
+        icode=col.get("_atom_site.pdbx_PDB_ins_code", -1),
+        comp=col.get("_atom_site.auth_comp_id", col.get("_atom_site.label_comp_id", -1)),
+        model=col.get("_atom_site.pdbx_PDB_model_num", -1),
     )
+
+
+def _cif_field(tokens: list[str], idx: int, default: str) -> str:
+    return tokens[idx] if idx >= 0 else default
 
 
 def inspect_cif_content(file_path: str) -> dict:
     polymer_atoms = 0
     hetero_atoms = 0
-    chains = set()
-    residues = set()
-    ligands = set()
-    models = set()
+    chains: set[str] = set()
+    residues: set[tuple[str, str]] = set()
+    ligands: set[str] = set()
+    models: set[str] = set()
     first_model = None
     last_col_index = None
-    grp_idx = asym_idx = seq_idx = icode_idx = comp_idx = model_idx = -1
+    cols = _CifColumns(-1, -1, -1, -1, -1, -1)
+    last_chain = None
+    last_res = None
 
     for col_index, tokens in _iter_cif_atom_site_rows(file_path):
         if col_index is not last_col_index:
-            grp_idx, asym_idx, seq_idx, icode_idx, comp_idx, model_idx = _resolve_cif_columns(col_index)
+            cols = _resolve_cif_columns(col_index)
             last_col_index = col_index
 
-        model_val = tokens[model_idx] if model_idx >= 0 else ""
+        model_val = _cif_field(tokens, cols.model, "")
         if model_val not in CIF_MISSING_VALUES:
             models.add(model_val)
             if first_model is None:
                 first_model = model_val
-            if model_val != first_model:
+            elif model_val != first_model:
                 continue
 
-        grp_val = tokens[grp_idx] if grp_idx >= 0 else "ATOM"
-        chain_val = tokens[asym_idx] if asym_idx >= 0 else "A"
+        grp_val = _cif_field(tokens, cols.group, "ATOM")
+        chain_val = _cif_field(tokens, cols.asym, "A")
         if chain_val in CIF_MISSING_VALUES:
             chain_val = "_"
-        seq_val = tokens[seq_idx] if seq_idx >= 0 else str(polymer_atoms + hetero_atoms + 1)
-        icode_val = tokens[icode_idx] if icode_idx >= 0 else ""
+        seq_val = tokens[cols.seq] if cols.seq >= 0 else str(polymer_atoms + hetero_atoms + 1)
+        icode_val = _cif_field(tokens, cols.icode, "")
         if icode_val not in CIF_MISSING_VALUES:
             seq_val = f"{seq_val}{icode_val}"
-        comp_val = tokens[comp_idx] if comp_idx >= 0 else ""
+        comp_val = _cif_field(tokens, cols.comp, "")
 
-        chains.add(chain_val)
+        if chain_val != last_chain:
+            chains.add(chain_val)
+            last_chain = chain_val
         if grp_val == "HETATM":
             hetero_atoms += 1
             if comp_val not in WATER_RESNS and comp_val not in CIF_MISSING_VALUES:
                 ligands.add(comp_val)
-                residues.add((chain_val, seq_val))
+                res_key = (chain_val, seq_val)
+                if res_key != last_res:
+                    residues.add(res_key)
+                    last_res = res_key
         else:
             polymer_atoms += 1
-            residues.add((chain_val, seq_val))
+            res_key = (chain_val, seq_val)
+            if res_key != last_res:
+                residues.add(res_key)
+                last_res = res_key
 
     if polymer_atoms + hetero_atoms == 0:
         raise ValueError(f"No valid _atom_site records parsed from CIF file: {file_path}")
@@ -256,7 +311,7 @@ def main():
             print(f" - Multi-state ensemble: {results['is_multi_state']} (models: {results['model_count']})")
         sys.exit(0)
     except Exception as exc:
-        logger.error(f"Validation failed: {exc}")
+        sys.stderr.write(f"Validation failed: {exc}\n")
         sys.exit(1)
 
 

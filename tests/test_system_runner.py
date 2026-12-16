@@ -201,6 +201,20 @@ def test_cli_pymol_runner_gzipped_input(tmp_path, run_cli, write_gzip_copy):
     assert os.path.exists(out_pse)
 
 
+def _assert_dashboard_html(content: str) -> None:
+    assert "<!DOCTYPE html>" in content
+    assert 'id="themeSelector"' in content
+    assert 'id="themeBtnLight"' in content
+    assert 'id="themeBtnDark"' in content
+    assert 'id="themeBtnSystem"' in content
+    assert 'id="themeToggle"' not in content
+    assert 'id="structure-coords"' in content
+    assert 'id="session-datasets"' in content
+    assert "synthetic_monomer.pdb" in content
+    assert "/usr/local/google" not in content
+    assert "structural_inspection" not in content
+
+
 def test_cli_generate_dashboard(tmp_path, run_cli):
     """Verify generate_dashboard CLI produces a valid interactive HTML dashboard without synthetic fixture leakage."""
     script = os.path.join(SCRIPTS_DIR, "generate_dashboard.py")
@@ -220,14 +234,8 @@ def test_cli_generate_dashboard(tmp_path, run_cli):
     with open(out_html, "r", encoding="utf-8") as f:
         content = f.read()
 
-    assert "<!DOCTYPE html>" in content
-    assert "themeToggle" in content
-    assert 'id="structure-coords"' in content
-    assert 'id="session-datasets"' in content
-    assert "synthetic_monomer.pdb" in content
+    _assert_dashboard_html(content)
     assert "synthetic_ligand_pocket.pdb" not in content
-    assert "structural_inspection" not in content
-    assert "/usr/local/google" not in content
     assert "100" in content
     assert "Confidence Distribution" in content
 
@@ -238,12 +246,7 @@ def test_prebuilt_ui_dashboard_exists():
     assert os.path.exists(ui_dashboard), "ui/dashboard.html must be pre-built in repository"
     with open(ui_dashboard, "r", encoding="utf-8") as f:
         content = f.read()
-    assert "<!DOCTYPE html>" in content
-    assert 'id="structure-coords"' in content
-    assert 'id="session-datasets"' in content
-    assert "synthetic_monomer.pdb" in content
-    assert "/usr/local/google" not in content
-    assert "structural_inspection" not in content
+    _assert_dashboard_html(content)
 
 
 def test_pymol_runner_dashboard_integration(tmp_path, run_cli):

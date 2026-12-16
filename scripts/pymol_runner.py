@@ -17,16 +17,15 @@ import stat
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict
+from typing import Any
 
-try:
+if __package__:
     from .fetch_structure import PDB_ID_RE, UNIPROT_ID_RE, fetch_alphafold_db, fetch_rcsb_pdb
-    from .validate_structure import validate_structure
-except ImportError:
+    from .validate_structure import normalize_cwd_relative_path, validate_structure
+else:
     from fetch_structure import PDB_ID_RE, UNIPROT_ID_RE, fetch_alphafold_db, fetch_rcsb_pdb
-    from validate_structure import validate_structure
+    from validate_structure import normalize_cwd_relative_path, validate_structure
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("pymol_runner")
 
 SUPPORTED_RECIPES = [
@@ -49,15 +48,14 @@ SUPPORTED_RECIPES = [
 ]
 
 RESI_SEL_RE = re.compile(r"^[0-9A-Za-z_+\-:]+$")
-# Also reused for single residue-index arguments (resi_a, resi_b, mutant_resi) to disallow ':' ranges.
-RESN_SEL_RE = re.compile(r"^[0-9A-Za-z_+\-]+$")
+SINGLE_TOKEN_SEL_RE = re.compile(r"^[0-9A-Za-z_+\-]+$")
 CHAIN_SEL_RE = re.compile(r"^[0-9A-Za-z_]+$")
-STANDARD_AA_CODES = {
+STANDARD_AA_CODES = frozenset({
     "ALA", "ARG", "ASN", "ASP", "CYS",
     "GLN", "GLU", "GLY", "HIS", "ILE",
     "LEU", "LYS", "MET", "PHE", "PRO",
     "SER", "THR", "TRP", "TYR", "VAL",
-}
+})
 _DEFAULT_RECIPE_PARAMS = {
     "active_residues": "57+102+195",
     "ligand_resn": "LIG",
@@ -74,128 +72,116 @@ _STATIC_OBJECT_RECIPES: dict[str, tuple[str, tuple[str, ...]]] = {
     "secondary_structure": (
         "protein_secstruct",
         (
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", obj_name)',
-            '        cmd.color("gray75", f"{obj_name} and ss l+\'\'")',
-            '        cmd.color("firebrick", f"{obj_name} and ss h")',
-            '        cmd.color("brightorange", f"{obj_name} and ss s")',
-            '        cmd.set("cartoon_fancy_helices", 1)',
+            'cmd.hide("everything", obj_name)',
+            'cmd.show("cartoon", obj_name)',
+            'cmd.color("gray75", f"{obj_name} and ss l+\'\'")',
+            'cmd.color("firebrick", f"{obj_name} and ss h")',
+            'cmd.color("brightorange", f"{obj_name} and ss s")',
+            'cmd.set("cartoon_fancy_helices", 1)',
         ),
     ),
     "bfactor_spectrum": (
         "protein_bfactor",
         (
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", obj_name)',
-            '        cmd.spectrum("b", "red_white_blue", f"{obj_name} and polymer.protein")',
+            'cmd.hide("everything", obj_name)',
+            'cmd.show("cartoon", obj_name)',
+            'cmd.spectrum("b", "red_white_blue", f"{obj_name} and polymer.protein")',
         ),
     ),
     "alphafold_plddt": (
         "af_structure",
         (
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", obj_name)',
-            '        cmd.set_color("af_very_low", [1.000, 0.490, 0.271])',
-            '        cmd.set_color("af_low", [1.000, 0.859, 0.075])',
-            '        cmd.set_color("af_confident", [0.396, 0.796, 0.953])',
-            '        cmd.set_color("af_very_high", [0.000, 0.325, 0.839])',
-            '        cmd.color("af_very_low", f"{obj_name} and b < 50")',
-            '        cmd.color("af_low", f"{obj_name} and b >= 50 and b < 70")',
-            '        cmd.color("af_confident", f"{obj_name} and b >= 70 and b < 90")',
-            '        cmd.color("af_very_high", f"{obj_name} and b >= 90")',
+            'cmd.hide("everything", obj_name)',
+            'cmd.show("cartoon", obj_name)',
+            'cmd.set_color("af_very_low", [1.000, 0.490, 0.271])',
+            'cmd.set_color("af_low", [1.000, 0.859, 0.075])',
+            'cmd.set_color("af_confident", [0.396, 0.796, 0.953])',
+            'cmd.set_color("af_very_high", [0.000, 0.325, 0.839])',
+            'cmd.color("af_very_low", f"{obj_name} and b < 50")',
+            'cmd.color("af_low", f"{obj_name} and b >= 50 and b < 70")',
+            'cmd.color("af_confident", f"{obj_name} and b >= 70 and b < 90")',
+            'cmd.color("af_very_high", f"{obj_name} and b >= 90")',
         ),
     ),
     "transparent_surface": (
         "surface_model",
         (
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", obj_name)',
-            '        cmd.color("slate", obj_name)',
-            '        cmd.show("surface", obj_name)',
-            '        cmd.set("transparency", 0.35, obj_name)',
-            '        cmd.set("surface_quality", 1)',
-            '        cmd.set("surface_color", "white", obj_name)',
+            'cmd.hide("everything", obj_name)',
+            'cmd.show("cartoon", obj_name)',
+            'cmd.color("slate", obj_name)',
+            'cmd.show("surface", obj_name)',
+            'cmd.set("transparency", 0.35, obj_name)',
+            'cmd.set("surface_quality", 1)',
+            'cmd.set("surface_color", "white", obj_name)',
         ),
     ),
     "electrostatic_surface": (
         "esp_model",
         (
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", obj_name)',
-            "        try:",
-            "            util.protein_vacuum_esp(obj_name, mode=2, quiet=1)",
-            "        except Exception:",
-            '            cmd.alter(obj_name, "q=0.0")',
-            '            cmd.alter(f"{obj_name} and resn LYS+ARG and name NZ+NH1+NH2", "q=1.0")',
-            '            cmd.alter(f"{obj_name} and resn ASP+GLU and name OD1+OD2+OE1+OE2", "q=-0.5")',
-            '            cmd.alter(f"{obj_name} and name N", "q=-0.3")',
-            '            cmd.alter(f"{obj_name} and name O", "q=-0.38")',
-            '            cmd.alter(f"{obj_name} and name C", "q=0.38")',
-            '            map_name = f"{obj_name}_e_map"',
-            '            pot_name = f"{obj_name}_e_pot"',
-            '            cmd.map_new(map_name, "coulomb_local", 1.0, obj_name, 5.0)',
-            '            cmd.ramp_new(pot_name, map_name, selection=obj_name, zero=1)',
-            '            cmd.show("surface", obj_name)',
-            '            cmd.set("surface_color", pot_name, obj_name)',
-            '        cmd.set("two_sided_lighting", 1)',
+            'cmd.hide("everything", obj_name)',
+            'cmd.show("cartoon", obj_name)',
+            "try:",
+            "    util.protein_vacuum_esp(obj_name, mode=2, quiet=1)",
+            "except Exception:",
+            '    cmd.alter(obj_name, "q=0.0")',
+            '    cmd.alter(f"{obj_name} and resn LYS+ARG and name NZ+NH1+NH2", "q=1.0")',
+            '    cmd.alter(f"{obj_name} and resn ASP+GLU and name OD1+OD2+OE1+OE2", "q=-0.5")',
+            '    cmd.alter(f"{obj_name} and name N", "q=-0.3")',
+            '    cmd.alter(f"{obj_name} and name O", "q=-0.38")',
+            '    cmd.alter(f"{obj_name} and name C", "q=0.38")',
+            '    map_name = f"{obj_name}_e_map"',
+            '    pot_name = f"{obj_name}_e_pot"',
+            '    cmd.map_new(map_name, "coulomb_local", 1.0, obj_name, 5.0)',
+            '    cmd.ramp_new(pot_name, map_name, selection=obj_name, zero=1)',
+            '    cmd.show("surface", obj_name)',
+            '    cmd.set("surface_color", pot_name, obj_name)',
+            'cmd.set("two_sided_lighting", 1)',
         ),
     ),
     "multichain_palette": (
         "complex_assembly",
         (
-            "        chains = cmd.get_chains(obj_name)",
-            '        print(f"Discovered {len(chains)} chains: {chains}")',
-            '        palette = ["deepteal", "salmon", "forest", "orange", "marine", "ruby", "warmpink", "slate", "sand"]',
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", obj_name)',
-            "        for i, chain_id in enumerate(chains):",
-            "            color_choice = palette[i % len(palette)]",
-            '            chain_sel = f"{obj_name} and chain {chain_id}"',
-            "            cmd.color(color_choice, chain_sel)",
-            '            residue_count = cmd.count_atoms(f"{chain_sel} and name CA")',
-            '            print(f"Chain {chain_id}: {residue_count} amino acid residues, color: {color_choice}")',
+            "chains = cmd.get_chains(obj_name)",
+            'print(f"Discovered {len(chains)} chains: {chains}")',
+            'palette = ["deepteal", "salmon", "forest", "orange", "marine", "ruby", "warmpink", "slate", "sand"]',
+            'cmd.hide("everything", obj_name)',
+            'cmd.show("cartoon", obj_name)',
+            "for i, chain_id in enumerate(chains):",
+            "    color_choice = palette[i % len(palette)]",
+            '    chain_sel = f"{obj_name} and chain {chain_id}"',
+            "    cmd.color(color_choice, chain_sel)",
+            '    residue_count = cmd.count_atoms(f"{chain_sel} and name CA")',
+            '    print(f"Chain {chain_id}: {residue_count} amino acid residues, color: {color_choice}")',
         ),
     ),
     "bfactor_putty": (
         "putty_model",
         (
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", obj_name)',
-            '        cmd.cartoon("putty", obj_name)',
-            '        cmd.set("cartoon_putty_scale_min", 0.3)',
-            '        cmd.set("cartoon_putty_scale_max", 3.0)',
-            '        cmd.set("cartoon_putty_radius", 0.35)',
-            '        cmd.spectrum("b", "rainbow", f"{obj_name} and polymer.protein")',
+            'cmd.hide("everything", obj_name)',
+            'cmd.show("cartoon", obj_name)',
+            'cmd.cartoon("putty", obj_name)',
+            'cmd.set("cartoon_putty_scale_min", 0.3)',
+            'cmd.set("cartoon_putty_scale_max", 3.0)',
+            'cmd.set("cartoon_putty_radius", 0.35)',
+            'cmd.spectrum("b", "rainbow", f"{obj_name} and polymer.protein")',
         ),
     ),
     "cavity_detection": (
         "cavity_target",
         (
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", obj_name)',
-            '        cmd.color("gray80", obj_name)',
-            '        cmd.set("surface_cavity_mode", 1)',
-            '        cmd.set("surface_cavity_radius", 5)',
-            '        cmd.set("surface_cavity_cutoff", 4)',
-            '        cmd.set("cavity_cull", 15)',
-            '        cmd.show("surface", obj_name)',
-            '        cmd.set("transparency", 0.45, obj_name)',
-            '        cmd.set("surface_color", "tv_yellow", obj_name)',
+            'cmd.hide("everything", obj_name)',
+            'cmd.show("cartoon", obj_name)',
+            'cmd.color("gray80", obj_name)',
+            'cmd.set("surface_cavity_mode", 1)',
+            'cmd.set("surface_cavity_radius", 5)',
+            'cmd.set("surface_cavity_cutoff", 4)',
+            'cmd.set("cavity_cull", 15)',
+            'cmd.show("surface", obj_name)',
+            'cmd.set("transparency", 0.45, obj_name)',
+            'cmd.set("surface_color", "tv_yellow", obj_name)',
         ),
     ),
 }
-
-
-def _to_repo_relative_path(path_str: str) -> str:
-    """Normalizes path_str, returning a CWD-relative path only when strictly inside CWD."""
-    expanded = os.path.abspath(os.path.expanduser(path_str))
-    cwd = os.path.abspath(os.getcwd())
-    try:
-        if os.path.commonpath([expanded, cwd]) == cwd:
-            return os.path.relpath(expanded, cwd)
-    except ValueError:
-        pass
-    return expanded
 
 
 def _validate_selection_token(value: Any, pattern: re.Pattern, flag_name: str) -> str:
@@ -229,7 +215,7 @@ def resolve_coordinate_input(input_target: str, cache_dir: str = "data/structure
 
     expanded = os.path.expanduser(input_target)
     if os.path.isfile(expanded) or os.path.isdir(expanded):
-        return _to_repo_relative_path(expanded)
+        return normalize_cwd_relative_path(expanded)
 
     stripped = input_target.strip()
     # Never classify paths containing separators or dots (e.g. output.pdb, pdb/a.pdb) as accessions
@@ -247,13 +233,13 @@ def resolve_coordinate_input(input_target: str, cache_dir: str = "data/structure
 
 def _emit_load_and_check(obj_name: str) -> list[str]:
     return [
-        f"        obj_name = {obj_name!r}",
-        "        cmd.load(structure_path, obj_name)",
-        "        atom_count = cmd.count_atoms(obj_name)",
-        "        if atom_count == 0:",
-        '            sys.stderr.write(f"Error: Zero atoms parsed from {structure_path}\\n")',
-        "            sys.exit(2)",
-        '        print(f"Loaded {atom_count} atoms from {structure_path}")',
+        f"obj_name = {obj_name!r}",
+        "cmd.load(structure_path, obj_name)",
+        "atom_count = cmd.count_atoms(obj_name)",
+        "if atom_count == 0:",
+        '    sys.stderr.write(f"Error: Zero atoms parsed from {structure_path}\\n")',
+        "    sys.exit(2)",
+        'print(f"Loaded {atom_count} atoms from {structure_path}")',
     ]
 
 
@@ -263,21 +249,21 @@ def _emit_render_and_save(
     orient_expr: str | None = "obj_name",
 ) -> list[str]:
     lines = [
-        '        cmd.set("ray_opaque_background", 1)',
-        '        cmd.bg_color("white")',
+        'cmd.set("ray_opaque_background", 1)',
+        'cmd.bg_color("white")',
     ]
     if orient_expr is not None:
-        lines.append(f"        cmd.orient({orient_expr})")
+        lines.append(f"cmd.orient({orient_expr})")
     lines.extend([
-        f"        cmd.zoom({zoom_expr}, buffer={buffer!r})",
-        "        cmd.png(output_png, width=1600, height=1200, dpi=300, ray=1)",
-        "        cmd.save(output_pse)",
-        '        print(f"Artifacts exported:\\n - {output_png}\\n - {output_pse}")',
+        f"cmd.zoom({zoom_expr}, buffer={buffer!r})",
+        "cmd.png(output_png, width=1600, height=1200, dpi=300, ray=1)",
+        "cmd.save(output_pse)",
+        'print(f"Artifacts exported:\\n - {output_png}\\n - {output_pse}")',
     ])
     return lines
 
 
-def _parse_recipe_params(recipe: str, params: Dict[str, Any]) -> Dict[str, Any]:
+def _parse_recipe_params(recipe: str, params: dict[str, Any]) -> dict[str, Any]:
     """Validates all supplied recipe parameters eagerly regardless of the selected recipe."""
     if recipe not in SUPPORTED_RECIPES:
         raise ValueError(f"Unsupported recipe: {recipe!r}")
@@ -299,12 +285,12 @@ def _parse_recipe_params(recipe: str, params: Dict[str, Any]) -> Dict[str, Any]:
             params.get("active_residues", defaults["active_residues"]), RESI_SEL_RE, "--active-residues"
         ),
         "ligand_resn": _validate_selection_token(
-            params.get("ligand_resn", defaults["ligand_resn"]), RESN_SEL_RE, "--ligand-resn"
+            params.get("ligand_resn", defaults["ligand_resn"]), SINGLE_TOKEN_SEL_RE, "--ligand-resn"
         ),
         "chain_a": _validate_selection_token(params.get("chain_a", defaults["chain_a"]), CHAIN_SEL_RE, "--chain-a"),
-        "resi_a": _validate_selection_token(params.get("resi_a", defaults["resi_a"]), RESN_SEL_RE, "--resi-a"),
+        "resi_a": _validate_selection_token(params.get("resi_a", defaults["resi_a"]), SINGLE_TOKEN_SEL_RE, "--resi-a"),
         "chain_b": _validate_selection_token(params.get("chain_b", defaults["chain_b"]), CHAIN_SEL_RE, "--chain-b"),
-        "resi_b": _validate_selection_token(params.get("resi_b", defaults["resi_b"]), RESN_SEL_RE, "--resi-b"),
+        "resi_b": _validate_selection_token(params.get("resi_b", defaults["resi_b"]), SINGLE_TOKEN_SEL_RE, "--resi-b"),
         "pocket_radius": _validate_positive_float(
             params.get("pocket_radius", defaults["pocket_radius"]), "--pocket-radius"
         ),
@@ -312,235 +298,261 @@ def _parse_recipe_params(recipe: str, params: Dict[str, Any]) -> Dict[str, Any]:
             params.get("mutant_chain", defaults["mutant_chain"]), CHAIN_SEL_RE, "--mutant-chain"
         ),
         "mutant_resi": _validate_selection_token(
-            params.get("mutant_resi", defaults["mutant_resi"]), RESN_SEL_RE, "--mutant-resi"
+            params.get("mutant_resi", defaults["mutant_resi"]), SINGLE_TOKEN_SEL_RE, "--mutant-resi"
         ),
         "target_aa": target_aa,
         "mobile_structure": mobile_structure,
     }
 
 
-def _emit_recipe_body(recipe: str, cfg: Dict[str, Any]) -> list[str]:
-    if recipe in _STATIC_OBJECT_RECIPES:
-        obj_name, body_lines = _STATIC_OBJECT_RECIPES[recipe]
-        return [*_emit_load_and_check(obj_name), *body_lines, *_emit_render_and_save()]
-
-    if recipe == "highlight_residues":
-        return [
-            *_emit_load_and_check("active_site_view"),
-            f"        active_resi = {cfg['active_residues']!r}",
-            '        active_sel = f"{obj_name} and resi {active_resi}"',
-            "        if cmd.count_atoms(active_sel) == 0:",
-            '            sys.stderr.write(f"Error: No atoms matched active residue selection {active_resi!r}\\n")',
-            "            sys.exit(2)",
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", f"{obj_name} and polymer.protein")',
-            '        cmd.color("gray80", f"{obj_name} and polymer.protein")',
-            '        cmd.show("sticks", active_sel)',
-            "        util.cnc(active_sel)",
-            '        cmd.set("stick_radius", 0.25)',
-            *_emit_render_and_save(zoom_expr="active_sel", buffer=4.0, orient_expr="active_sel"),
-        ]
-
-    if recipe == "batch_rendering":
-        return [
-            "        import shutil",
-            '        valid_exts = {".pdb", ".cif", ".mmcif", ".gz"}',
-            '        out_dir = os.path.dirname(output_png) or "."',
-            "        if os.path.isdir(structure_path):",
-            "            with os.scandir(structure_path) as it:",
-            "                entries = sorted(",
-            "                    entry.path for entry in it",
-            "                    if entry.is_file() and os.path.splitext(entry.name)[1].lower() in valid_exts",
-            "                )",
-            "        else:",
-            "            entries = [structure_path]",
-            "        rendered = 0",
-            "        for idx, entry_path in enumerate(entries):",
-            "            base_name = os.path.splitext(os.path.basename(entry_path))[0]",
-            '            obj_name = f"batch_obj_{idx}"',
-            "            cmd.load(entry_path, obj_name)",
-            "            atom_count = cmd.count_atoms(obj_name)",
-            "            if atom_count == 0:",
-            '                sys.stderr.write(f"Skipping empty structure: {entry_path}\\n")',
-            "                cmd.delete(obj_name)",
-            "                continue",
-            '            cmd.hide("everything", obj_name)',
-            '            cmd.show("cartoon", obj_name)',
-            '            cmd.color("marine", obj_name)',
-            '            cmd.set("ray_opaque_background", 1)',
-            '            cmd.bg_color("white")',
-            "            cmd.orient(obj_name)",
-            "            cmd.zoom(obj_name, buffer=2.0)",
-            '            entry_png = output_png if len(entries) == 1 else os.path.join(out_dir, f"{base_name}.png")',
-            '            entry_pse = output_pse if len(entries) == 1 else os.path.join(out_dir, f"{base_name}.pse")',
-            "            cmd.png(entry_png, width=1200, height=900, dpi=150, ray=1)",
-            "            cmd.save(entry_pse)",
-            "            if rendered == 0 and len(entries) > 1:",
-            "                for src, dst in ((entry_png, output_png), (entry_pse, output_pse)):",
-            "                    if os.path.abspath(src) != os.path.abspath(dst):",
-            "                        shutil.copyfile(src, dst)",
-            "            cmd.delete(obj_name)",
-            "            rendered += 1",
-            '            print(f"Batch rendered {entry_path}: {atom_count} atoms -> {entry_png}")',
-            "        if rendered == 0:",
-            '            sys.stderr.write(f"Error: Zero valid structures rendered from {structure_path}\\n")',
-            "            sys.exit(2)",
-        ]
-
-    if recipe == "distance_measurement":
-        return [
-            *_emit_load_and_check("dist_target"),
-            f"        chain_a, resi_a = {cfg['chain_a']!r}, {cfg['resi_a']!r}",
-            f"        chain_b, resi_b = {cfg['chain_b']!r}, {cfg['resi_b']!r}",
-            '        sel_a = f"{obj_name} and chain {chain_a} and resi {resi_a} and name CA"',
-            '        sel_b = f"{obj_name} and chain {chain_b} and resi {resi_b} and name CA"',
-            "        if cmd.count_atoms(sel_a) == 0 or cmd.count_atoms(sel_b) == 0:",
-            '            sys.stderr.write(f"Error: Target C-alpha atoms not found for {chain_a}:{resi_a} and {chain_b}:{resi_b}\\n")',
-            "            sys.exit(2)",
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", obj_name)',
-            '        cmd.color("gray75", obj_name)',
-            '        dist_name = f"dist_{resi_a}_{resi_b}"',
-            "        cmd.distance(dist_name, sel_a, sel_b)",
-            "        dist_value = cmd.get_distance(sel_a, sel_b)",
-            '        print(f"Euclidean distance between {chain_a}:{resi_a} and {chain_b}:{resi_b}: {dist_value:.3f} Angstroms")',
-            '        cmd.set("dash_color", "ruby")',
-            '        cmd.set("dash_width", 3.0)',
-            '        cmd.set("dash_gap", 0.3)',
-            '        pair_sel = f"byres (({sel_a}) or ({sel_b}))"',
-            '        cmd.show("sticks", pair_sel)',
-            "        util.cnc(pair_sel)",
-            *_emit_render_and_save(zoom_expr="pair_sel", buffer=5.0, orient_expr="pair_sel"),
-        ]
-
-    if recipe == "pocket_zoom":
-        return [
-            *_emit_load_and_check("complex_view"),
-            f"        ligand_resn = {cfg['ligand_resn']!r}",
-            f"        radius_angstrom = {cfg['pocket_radius']!r}",
-            '        ligand_sel = f"{obj_name} and resn {ligand_resn} and organic"',
-            "        if cmd.count_atoms(ligand_sel) == 0:",
-            '            sys.stderr.write(f"Error: Ligand {ligand_resn!r} not found in {structure_path}\\n")',
-            "            sys.exit(2)",
-            '        pocket_sel = f"byres (({obj_name} and polymer.protein) within {radius_angstrom} of ({ligand_sel}))"',
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", f"{obj_name} and polymer.protein")',
-            '        cmd.color("gray85", f"{obj_name} and polymer.protein")',
-            '        cmd.show("sticks", pocket_sel)',
-            "        util.cbac(pocket_sel)",
-            '        cmd.show("sticks", ligand_sel)',
-            "        util.cbag(ligand_sel)",
-            '        cmd.set("stick_radius", 0.3, ligand_sel)',
-            '        focus_sel = f"({ligand_sel}) or ({pocket_sel})"',
-            *_emit_render_and_save(zoom_expr="focus_sel", buffer=3.0, orient_expr="focus_sel"),
-        ]
-
-    if recipe == "protein_ligand_contacts":
-        return [
-            *_emit_load_and_check("interaction_complex"),
-            f"        ligand_resn = {cfg['ligand_resn']!r}",
-            '        preferred_sel = f"{obj_name} and resn {ligand_resn} and organic"',
-            "        ligand_atoms = (",
-            '            cmd.get_model(f"first ({preferred_sel})").atom',
-            '            or cmd.get_model(f"first ({obj_name} and organic)").atom',
-            "        )",
-            "        if not ligand_atoms:",
-            '            sys.stderr.write(f"Error: No organic ligand detected in {structure_path}\\n")',
-            "            sys.exit(2)",
-            "        first_lig = ligand_atoms[0]",
-            '        lig_sel = f"{obj_name} and chain {first_lig.chain} and resi {first_lig.resi} and resn {first_lig.resn}"',
-            '        pocket_residues = f"byres (({obj_name} and polymer.protein) within 4.5 of ({lig_sel}))"',
-            '        pocket_waters = f"({obj_name} and solvent) within 3.5 of ({lig_sel})"',
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", f"{obj_name} and polymer.protein")',
-            '        cmd.color("gray90", f"{obj_name} and polymer.protein")',
-            '        cmd.show("sticks", pocket_residues)',
-            "        util.cbac(pocket_residues)",
-            '        cmd.show("sticks", lig_sel)',
-            "        util.cbag(lig_sel)",
-            '        cmd.set("stick_radius", 0.35, lig_sel)',
-            "        if cmd.count_atoms(pocket_waters) > 0:",
-            '            cmd.show("spheres", pocket_waters)',
-            '            cmd.set("sphere_scale", 0.25, pocket_waters)',
-            '            cmd.color("red", pocket_waters)',
-            '        polar_obj = "polar_contacts"',
-            '        cmd.distance(polar_obj, lig_sel, f"({pocket_residues}) or ({pocket_waters})", cutoff=3.5, mode=2)',
-            '        cmd.set("dash_color", "yellow")',
-            '        cmd.set("dash_width", 3.0)',
-            '        cmd.set("dash_gap", 0.25)',
-            '        cmd.hide("labels", polar_obj)',
-            '        focus_sel = f"({lig_sel}) or ({pocket_residues})"',
-            *_emit_render_and_save(zoom_expr="focus_sel", buffer=3.0, orient_expr="focus_sel"),
-        ]
-
-    if recipe == "mutagenesis":
-        return [
-            *_emit_load_and_check("mutant_model"),
-            f"        mutant_chain = {cfg['mutant_chain']!r}",
-            f"        mutant_resi = {cfg['mutant_resi']!r}",
-            f"        target_aa = {cfg['target_aa']!r}",
-            '        mutant_resi_sel = f"{obj_name} and chain {mutant_chain} and resi {mutant_resi}"',
-            "        if cmd.count_atoms(mutant_resi_sel) == 0:",
-            '            sys.stderr.write(f"Error: Mutation target {mutant_chain}:{mutant_resi} not found\\n")',
-            "            sys.exit(2)",
-            '        cmd.wizard("mutagenesis")',
-            "        cmd.refresh_wizard()",
-            "        cmd.get_wizard().set_mode(target_aa)",
-            '        cmd.get_wizard().do_select(f"/{obj_name}//{mutant_chain}/{mutant_resi}")',
-            "        cmd.get_wizard().apply()",
-            "        cmd.set_wizard(None)",
-            '        cmd.hide("everything", obj_name)',
-            '        cmd.show("cartoon", obj_name)',
-            '        cmd.color("gray80", obj_name)',
-            '        cmd.show("sticks", mutant_resi_sel)',
-            "        util.cnc(mutant_resi_sel)",
-            *_emit_render_and_save(zoom_expr="mutant_resi_sel", buffer=5.0, orient_expr="mutant_resi_sel"),
-        ]
-
-    if recipe == "superposition":
-        return [
-            '        target_obj = "target_struct"',
-            '        mobile_obj = "mobile_struct"',
-            "        cmd.load(structure_path, target_obj)",
-            "        cmd.load(mobile_path, mobile_obj)",
-            "        if cmd.count_atoms(target_obj) == 0 or cmd.count_atoms(mobile_obj) == 0:",
-            '            sys.stderr.write("Error: Zero atoms parsed for superposition alignment\\n")',
-            "            sys.exit(2)",
-            "        try:",
-            "            align_result = cmd.align(mobile_obj, target_obj, cutoff=2.0, cycles=5)",
-            "            rmsd, aligned_atoms = align_result[0], align_result[1]",
-            '            print(f"Sequence alignment succeeded: RMSD={rmsd:.3f} across {aligned_atoms} atoms")',
-            "            if aligned_atoms < 15:",
-            '                raise RuntimeError("Fewer than 15 atoms aligned")',
-            "        except Exception as exc:",
-            '            print(f"Standard align fallback ({exc}); running cealign.")',
-            "            ce_result = cmd.cealign(target=target_obj, mobile=mobile_obj)",
-            '            rmsd = ce_result["RMSD"]',
-            '            aligned_atoms = ce_result["alignment_length"]',
-            '            print(f"CEAlign succeeded: RMSD={rmsd:.3f} across {aligned_atoms} aligned residues")',
-            '        cmd.hide("everything", "all")',
-            '        cmd.show("cartoon", "all")',
-            '        cmd.color("marine", target_obj)',
-            '        cmd.color("salmon", mobile_obj)',
-            *_emit_render_and_save(zoom_expr='"all"', buffer=2.0, orient_expr="target_obj"),
-        ]
-
-    # session_modify
+def _emit_highlight_residues(cfg: dict[str, Any]) -> list[str]:
     return [
-        "        cmd.load(structure_path)",
-        '        atom_count = cmd.count_atoms("all")',
-        "        if atom_count == 0:",
-        '            sys.stderr.write(f"Error: Zero atoms loaded from session {structure_path}\\n")',
-        "            sys.exit(2)",
-        '        target_sel = "polymer.protein" if cmd.count_atoms("polymer.protein") > 0 else "all"',
-        '        cmd.show("surface", target_sel)',
-        '        cmd.set("transparency", 0.3, target_sel)',
-        '        cmd.color("lightteal", target_sel)',
+        *_emit_load_and_check("active_site_view"),
+        f"active_resi = {cfg['active_residues']!r}",
+        'active_sel = f"{obj_name} and resi {active_resi}"',
+        "if cmd.count_atoms(active_sel) == 0:",
+        '    sys.stderr.write(f"Error: No atoms matched active residue selection {active_resi!r}\\n")',
+        "    sys.exit(2)",
+        'cmd.hide("everything", obj_name)',
+        'cmd.show("cartoon", f"{obj_name} and polymer.protein")',
+        'cmd.color("gray80", f"{obj_name} and polymer.protein")',
+        'cmd.show("sticks", active_sel)',
+        "util.cnc(active_sel)",
+        'cmd.set("stick_radius", 0.25)',
+        *_emit_render_and_save(zoom_expr="active_sel", buffer=4.0, orient_expr="active_sel"),
+    ]
+
+
+def _emit_batch_rendering(_cfg: dict[str, Any]) -> list[str]:
+    return [
+        "import shutil",
+        'valid_exts = {".pdb", ".cif", ".mmcif", ".gz"}',
+        'out_dir = os.path.dirname(output_png) or "."',
+        "if os.path.isdir(structure_path):",
+        "    with os.scandir(structure_path) as it:",
+        "        entries = sorted(",
+        "            entry.path for entry in it",
+        "            if entry.is_file() and os.path.splitext(entry.name)[1].lower() in valid_exts",
+        "        )",
+        "else:",
+        "    entries = [structure_path]",
+        "rendered = 0",
+        "for idx, entry_path in enumerate(entries):",
+        "    base_name = os.path.splitext(os.path.basename(entry_path))[0]",
+        '    obj_name = f"batch_obj_{idx}"',
+        "    cmd.load(entry_path, obj_name)",
+        "    atom_count = cmd.count_atoms(obj_name)",
+        "    if atom_count == 0:",
+        '        sys.stderr.write(f"Skipping empty structure: {entry_path}\\n")',
+        "        cmd.delete(obj_name)",
+        "        continue",
+        '    cmd.hide("everything", obj_name)',
+        '    cmd.show("cartoon", obj_name)',
+        '    cmd.color("marine", obj_name)',
+        '    cmd.set("ray_opaque_background", 1)',
+        '    cmd.bg_color("white")',
+        "    cmd.orient(obj_name)",
+        "    cmd.zoom(obj_name, buffer=2.0)",
+        '    entry_png = output_png if len(entries) == 1 else os.path.join(out_dir, f"{base_name}.png")',
+        '    entry_pse = output_pse if len(entries) == 1 else os.path.join(out_dir, f"{base_name}.pse")',
+        "    cmd.png(entry_png, width=1200, height=900, dpi=150, ray=1)",
+        "    cmd.save(entry_pse)",
+        "    if rendered == 0 and len(entries) > 1:",
+        "        for src, dst in ((entry_png, output_png), (entry_pse, output_pse)):",
+        "            if os.path.abspath(src) != os.path.abspath(dst):",
+        "                shutil.copyfile(src, dst)",
+        "    cmd.delete(obj_name)",
+        "    rendered += 1",
+        '    print(f"Batch rendered {entry_path}: {atom_count} atoms -> {entry_png}")',
+        "if rendered == 0:",
+        '    sys.stderr.write(f"Error: Zero valid structures rendered from {structure_path}\\n")',
+        "    sys.exit(2)",
+    ]
+
+
+def _emit_distance_measurement(cfg: dict[str, Any]) -> list[str]:
+    return [
+        *_emit_load_and_check("dist_target"),
+        f"chain_a, resi_a = {cfg['chain_a']!r}, {cfg['resi_a']!r}",
+        f"chain_b, resi_b = {cfg['chain_b']!r}, {cfg['resi_b']!r}",
+        'sel_a = f"{obj_name} and chain {chain_a} and resi {resi_a} and name CA"',
+        'sel_b = f"{obj_name} and chain {chain_b} and resi {resi_b} and name CA"',
+        "if cmd.count_atoms(sel_a) == 0 or cmd.count_atoms(sel_b) == 0:",
+        '    sys.stderr.write(f"Error: Target C-alpha atoms not found for {chain_a}:{resi_a} and {chain_b}:{resi_b}\\n")',
+        "    sys.exit(2)",
+        'cmd.hide("everything", obj_name)',
+        'cmd.show("cartoon", obj_name)',
+        'cmd.color("gray75", obj_name)',
+        'dist_name = f"dist_{resi_a}_{resi_b}"',
+        "cmd.distance(dist_name, sel_a, sel_b)",
+        "dist_value = cmd.get_distance(sel_a, sel_b)",
+        'print(f"Euclidean distance between {chain_a}:{resi_a} and {chain_b}:{resi_b}: {dist_value:.3f} Angstroms")',
+        'cmd.set("dash_color", "ruby")',
+        'cmd.set("dash_width", 3.0)',
+        'cmd.set("dash_gap", 0.3)',
+        'pair_sel = f"byres (({sel_a}) or ({sel_b}))"',
+        'cmd.show("sticks", pair_sel)',
+        "util.cnc(pair_sel)",
+        *_emit_render_and_save(zoom_expr="pair_sel", buffer=5.0, orient_expr="pair_sel"),
+    ]
+
+
+def _emit_pocket_zoom(cfg: dict[str, Any]) -> list[str]:
+    return [
+        *_emit_load_and_check("complex_view"),
+        f"ligand_resn = {cfg['ligand_resn']!r}",
+        f"radius_angstrom = {cfg['pocket_radius']!r}",
+        'ligand_sel = f"{obj_name} and resn {ligand_resn} and organic"',
+        "if cmd.count_atoms(ligand_sel) == 0:",
+        '    sys.stderr.write(f"Error: Ligand {ligand_resn!r} not found in {structure_path}\\n")',
+        "    sys.exit(2)",
+        # Materialize the spatial within query once (enable=0 avoids selection indicator dots).
+        'pocket_sel = "pocket_sel"',
+        'cmd.select(pocket_sel, f"byres (({obj_name} and polymer.protein) within {radius_angstrom} of ({ligand_sel}))", enable=0)',
+        'cmd.hide("everything", obj_name)',
+        'cmd.show("cartoon", f"{obj_name} and polymer.protein")',
+        'cmd.color("gray85", f"{obj_name} and polymer.protein")',
+        'cmd.show("sticks", pocket_sel)',
+        "util.cbac(pocket_sel)",
+        'cmd.show("sticks", ligand_sel)',
+        "util.cbag(ligand_sel)",
+        'cmd.set("stick_radius", 0.3, ligand_sel)',
+        'focus_sel = f"({ligand_sel}) or {pocket_sel}"',
+        *_emit_render_and_save(zoom_expr="focus_sel", buffer=3.0, orient_expr="focus_sel"),
+    ]
+
+
+def _emit_protein_ligand_contacts(cfg: dict[str, Any]) -> list[str]:
+    return [
+        *_emit_load_and_check("interaction_complex"),
+        f"ligand_resn = {cfg['ligand_resn']!r}",
+        'preferred_sel = f"{obj_name} and resn {ligand_resn} and organic"',
+        "ligand_atoms = (",
+        '    cmd.get_model(f"first ({preferred_sel})").atom',
+        '    or cmd.get_model(f"first ({obj_name} and organic)").atom',
+        ")",
+        "if not ligand_atoms:",
+        '    sys.stderr.write(f"Error: No organic ligand detected in {structure_path}\\n")',
+        "    sys.exit(2)",
+        "first_lig = ligand_atoms[0]",
+        'lig_sel = f"{obj_name} and chain {first_lig.chain} and resi {first_lig.resi} and resn {first_lig.resn}"',
+        # Materialize both spatial within selections once instead of re-evaluating per PyMOL command.
+        'pocket_residues = "pocket_residues"',
+        'cmd.select(pocket_residues, f"byres (({obj_name} and polymer.protein) within 4.5 of ({lig_sel}))", enable=0)',
+        'pocket_waters = "pocket_waters"',
+        'cmd.select(pocket_waters, f"({obj_name} and solvent) within 3.5 of ({lig_sel})", enable=0)',
+        'cmd.hide("everything", obj_name)',
+        'cmd.show("cartoon", f"{obj_name} and polymer.protein")',
+        'cmd.color("gray90", f"{obj_name} and polymer.protein")',
+        'cmd.show("sticks", pocket_residues)',
+        "util.cbac(pocket_residues)",
+        'cmd.show("sticks", lig_sel)',
+        "util.cbag(lig_sel)",
+        'cmd.set("stick_radius", 0.35, lig_sel)',
+        "if cmd.count_atoms(pocket_waters) > 0:",
+        '    cmd.show("spheres", pocket_waters)',
+        '    cmd.set("sphere_scale", 0.25, pocket_waters)',
+        '    cmd.color("red", pocket_waters)',
+        'polar_obj = "polar_contacts"',
+        'cmd.distance(polar_obj, lig_sel, f"{pocket_residues} or {pocket_waters}", cutoff=3.5, mode=2)',
+        'cmd.set("dash_color", "yellow")',
+        'cmd.set("dash_width", 3.0)',
+        'cmd.set("dash_gap", 0.25)',
+        'cmd.hide("labels", polar_obj)',
+        'focus_sel = f"({lig_sel}) or {pocket_residues}"',
+        *_emit_render_and_save(zoom_expr="focus_sel", buffer=3.0, orient_expr="focus_sel"),
+    ]
+
+
+def _emit_mutagenesis(cfg: dict[str, Any]) -> list[str]:
+    return [
+        *_emit_load_and_check("mutant_model"),
+        f"mutant_chain = {cfg['mutant_chain']!r}",
+        f"mutant_resi = {cfg['mutant_resi']!r}",
+        f"target_aa = {cfg['target_aa']!r}",
+        'mutant_resi_sel = f"{obj_name} and chain {mutant_chain} and resi {mutant_resi}"',
+        "if cmd.count_atoms(mutant_resi_sel) == 0:",
+        '    sys.stderr.write(f"Error: Mutation target {mutant_chain}:{mutant_resi} not found\\n")',
+        "    sys.exit(2)",
+        'cmd.wizard("mutagenesis")',
+        "cmd.refresh_wizard()",
+        "cmd.get_wizard().set_mode(target_aa)",
+        'cmd.get_wizard().do_select(f"/{obj_name}//{mutant_chain}/{mutant_resi}")',
+        "cmd.get_wizard().apply()",
+        "cmd.set_wizard(None)",
+        'cmd.hide("everything", obj_name)',
+        'cmd.show("cartoon", obj_name)',
+        'cmd.color("gray80", obj_name)',
+        'cmd.show("sticks", mutant_resi_sel)',
+        "util.cnc(mutant_resi_sel)",
+        *_emit_render_and_save(zoom_expr="mutant_resi_sel", buffer=5.0, orient_expr="mutant_resi_sel"),
+    ]
+
+
+def _emit_superposition(_cfg: dict[str, Any]) -> list[str]:
+    return [
+        'target_obj = "target_struct"',
+        'mobile_obj = "mobile_struct"',
+        "cmd.load(structure_path, target_obj)",
+        "cmd.load(mobile_path, mobile_obj)",
+        "if cmd.count_atoms(target_obj) == 0 or cmd.count_atoms(mobile_obj) == 0:",
+        '    sys.stderr.write("Error: Zero atoms parsed for superposition alignment\\n")',
+        "    sys.exit(2)",
+        "try:",
+        "    align_result = cmd.align(mobile_obj, target_obj, cutoff=2.0, cycles=5)",
+        "    rmsd, aligned_atoms = align_result[0], align_result[1]",
+        '    print(f"Sequence alignment succeeded: RMSD={rmsd:.3f} across {aligned_atoms} atoms")',
+        "    if aligned_atoms < 15:",
+        '        raise RuntimeError("Fewer than 15 atoms aligned")',
+        "except Exception as exc:",
+        '    print(f"Standard align fallback ({exc}); running cealign.")',
+        "    ce_result = cmd.cealign(target=target_obj, mobile=mobile_obj)",
+        '    rmsd = ce_result["RMSD"]',
+        '    aligned_atoms = ce_result["alignment_length"]',
+        '    print(f"CEAlign succeeded: RMSD={rmsd:.3f} across {aligned_atoms} aligned residues")',
+        'cmd.hide("everything", "all")',
+        'cmd.show("cartoon", "all")',
+        'cmd.color("marine", target_obj)',
+        'cmd.color("salmon", mobile_obj)',
+        *_emit_render_and_save(zoom_expr='"all"', buffer=2.0, orient_expr="target_obj"),
+    ]
+
+
+def _emit_session_modify(_cfg: dict[str, Any]) -> list[str]:
+    return [
+        "cmd.load(structure_path)",
+        'atom_count = cmd.count_atoms("all")',
+        "if atom_count == 0:",
+        '    sys.stderr.write(f"Error: Zero atoms loaded from session {structure_path}\\n")',
+        "    sys.exit(2)",
+        'target_sel = "polymer.protein" if cmd.count_atoms("polymer.protein") > 0 else "all"',
+        'cmd.show("surface", target_sel)',
+        'cmd.set("transparency", 0.3, target_sel)',
+        'cmd.color("lightteal", target_sel)',
         *_emit_render_and_save(zoom_expr='"all"', buffer=2.0, orient_expr=None),
     ]
 
 
-def generate_pep723_script(recipe: str, params: Dict[str, Any], output_script: str) -> str:
+_DYNAMIC_RECIPE_EMITTERS = {
+    "highlight_residues": _emit_highlight_residues,
+    "batch_rendering": _emit_batch_rendering,
+    "distance_measurement": _emit_distance_measurement,
+    "pocket_zoom": _emit_pocket_zoom,
+    "protein_ligand_contacts": _emit_protein_ligand_contacts,
+    "mutagenesis": _emit_mutagenesis,
+    "superposition": _emit_superposition,
+    "session_modify": _emit_session_modify,
+}
+
+
+def _emit_recipe_body(recipe: str, cfg: dict[str, Any]) -> list[str]:
+    if recipe in _STATIC_OBJECT_RECIPES:
+        obj_name, body_lines = _STATIC_OBJECT_RECIPES[recipe]
+        return [*_emit_load_and_check(obj_name), *body_lines, *_emit_render_and_save()]
+    return _DYNAMIC_RECIPE_EMITTERS[recipe](cfg)
+
+
+def generate_pep723_script(recipe: str, params: dict[str, Any], output_script: str) -> str:
     """
     Generates a standalone PEP 723 compliant Python script for a given recipe.
     All external values are strictly validated and serialized with repr() to prevent
@@ -595,7 +607,7 @@ def generate_pep723_script(recipe: str, params: Dict[str, Any], output_script: s
         "",
         "    exit_code = 0",
         "    try:",
-        *_emit_recipe_body(recipe, cfg),
+        *(f"        {line}" for line in _emit_recipe_body(recipe, cfg)),
         "    except SystemExit as exc:",
         "        exit_code = exc.code if isinstance(exc.code, int) else 1",
         "    except Exception as exc:",
@@ -647,7 +659,7 @@ def _make_result(
     stderr: str,
     output_png: str | None,
     output_pse: str | None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     return {
         "recipe": recipe,
         "success": exit_code == 0,
@@ -659,7 +671,7 @@ def _make_result(
     }
 
 
-def execute_recipe_in_process(recipe: str, params: Dict[str, Any], timeout: int = 300) -> Dict[str, Any]:
+def execute_recipe_in_process(recipe: str, params: dict[str, Any], timeout: int = 300) -> dict[str, Any]:
     """
     Executes a PyMOL recipe directly in a dedicated headless sub-process.
     """
@@ -718,9 +730,9 @@ def _preflight_validate(recipe: str, resolved_structure: str, resolved_mobile: s
 
 
 def _write_dashboard(dash_arg: str, structure_path: str, out_png: str, out_pse: str, recipe: str) -> str:
-    try:
+    if __package__:
         from .generate_dashboard import build_dashboard_html
-    except ImportError:
+    else:
         from generate_dashboard import build_dashboard_html
 
     dash_path = os.path.expanduser(dash_arg)
@@ -745,7 +757,7 @@ def _emit_error(args: argparse.Namespace, message: str, exit_code: int = 1) -> N
     sys.exit(exit_code)
 
 
-def main():
+def _build_arg_parser() -> argparse.ArgumentParser:
     defaults = _DEFAULT_RECIPE_PARAMS
     parser = argparse.ArgumentParser(description="pymol-visualize: PyMOL Skill Execution Harness and Script Generator.")
     parser.add_argument("--recipe", choices=SUPPORTED_RECIPES, default="secondary_structure", help="Recipe name")
@@ -776,7 +788,12 @@ def main():
         help="Path to generate HTML dashboard after rendering (defaults to ui/dashboard.html)",
     )
     parser.add_argument("--json", action="store_true", help="Format CLI output as JSON")
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    args = _build_arg_parser().parse_args()
 
     for flag_name, flag_val in (
         ("--dashboard", args.dashboard),
@@ -797,8 +814,8 @@ def main():
     except Exception as exc:
         _emit_error(args, str(exc), exit_code=1)
 
-    out_png = _to_repo_relative_path(args.out_png)
-    out_pse = _to_repo_relative_path(args.out_pse)
+    out_png = normalize_cwd_relative_path(args.out_png)
+    out_pse = normalize_cwd_relative_path(args.out_pse)
 
     params = {
         "structure_path": resolved_structure,

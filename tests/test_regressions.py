@@ -5,6 +5,7 @@ mmCIF/NMR/compressed parsing, CLI fail-closed semantics, and package importabili
 """
 
 import ast
+from html.parser import HTMLParser
 import importlib
 import json
 import os
@@ -360,6 +361,7 @@ def test_dashboard_escapes_script_breakout_and_xss_filenames(tmp_path):
     assert "synthetic_ligand_pocket.pdb" not in html_out
     assert "structural_inspection" not in html_out
     assert "/usr/local/google" not in html_out
+    assert str(tmp_path) not in html_out
 
     # Extract embedded JSON scripts and verify valid JSON round-trip
     coords_match = re.search(
@@ -379,6 +381,119 @@ def test_dashboard_escapes_script_breakout_and_xss_filenames(tmp_path):
     assert ds_match is not None
     ds_obj = json.loads(ds_match.group(1))
     assert list(ds_obj.keys()) == [evil_pdb.name]
+
+
+class _ThemeSelectorParser(HTMLParser):
+    """Extracts #themeSelector attributes and child <button> metadata from dashboard HTML."""
+
+    def __init__(self):
+        super().__init__()
+        self.selector_attrs: dict[str, str | None] | None = None
+        self.buttons: list[dict] = []
+        self._selector_depth = 0
+        self._current_button: dict | None = None
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if self._selector_depth == 0 and tag == "div" and attr_map.get("id") == "themeSelector":
+            self.selector_attrs = attr_map
+            self._selector_depth = 1
+            return
+        if self._selector_depth > 0:
+            if tag == "div":
+                self._selector_depth += 1
+            elif tag == "button":
+                self._current_button = {"attrs": attr_map, "has_svg": False, "text": []}
+            elif tag == "svg" and self._current_button is not None:
+                self._current_button["has_svg"] = True
+
+    def handle_endtag(self, tag):
+        if self._selector_depth == 0:
+            return
+        if tag == "div":
+            self._selector_depth -= 1
+        elif tag == "button" and self._current_button is not None:
+            self.buttons.append(self._current_button)
+            self._current_button = None
+
+    def handle_data(self, data):
+        if self._current_button is not None:
+            self._current_button["text"].append(data)
+
+
+@pytest.mark.parametrize("source", ["generated", "prebuilt"])
+def test_dashboard_icon_only_three_way_theme_selector(source):
+    """Verify generated and prebuilt dashboards expose an icon-only Light/Dark/System theme selector."""
+    if source == "generated":
+        pdb_path = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
+        html_doc = generate_dashboard.build_dashboard_html(
+            structure_path=pdb_path,
+            png_path="",
+            pse_path="",
+            recipe="secondary_structure",
+        )
+    else:
+        prebuilt_path = os.path.join(ROOT_DIR, "ui", "dashboard.html")
+        with open(prebuilt_path, "r", encoding="utf-8") as f:
+            html_doc = f.read()
+
+    assert 'id="themeToggle"' not in html_doc, f"{source} still has legacy themeToggle"
+    assert ':root[data-theme="light"]' in html_doc, f"{source} missing scoped :root[data-theme=\"light\"]"
+    assert ':root[data-theme="dark"]' in html_doc, f"{source} missing scoped :root[data-theme=\"dark\"]"
+    assert not re.search(r"(?m)^\s*\[data-theme=", html_doc), f"{source} has unscoped [data-theme=...] CSS selector"
+
+    parser = _ThemeSelectorParser()
+    parser.feed(html_doc)
+    assert parser.selector_attrs is not None, f"{source} missing #themeSelector"
+    assert parser.selector_attrs.get("role") == "group"
+    assert parser.selector_attrs.get("aria-label") == "Color theme"
+    assert "onclick" not in parser.selector_attrs
+
+    assert len(parser.buttons) == 3, f"{source} expected 3 theme buttons, got {len(parser.buttons)}"
+    expected = [
+        ("themeBtnLight", "light"),
+        ("themeBtnDark", "dark"),
+        ("themeBtnSystem", "system"),
+    ]
+    for btn, (btn_id, mode) in zip(parser.buttons, expected):
+        attrs = btn["attrs"]
+        assert attrs.get("id") == btn_id
+        assert attrs.get("data-theme") == mode
+        assert attrs.get("aria-pressed") == "false"
+        assert attrs.get("aria-label")
+        assert attrs.get("title")
+        assert "onclick" not in attrs
+        assert btn["has_svg"], f"{source} {btn_id} missing inline <svg>"
+        visible_text = "".join(btn["text"]).strip()
+        assert visible_text == "", f"{source} {btn_id} must be icon-only, found text: {visible_text!r}"
+
+    head_match = re.search(r"<head>(.*?)</head>", html_doc, re.S)
+    assert head_match is not None
+    head_html = head_match.group(1)
+    assert "localStorage.getItem('pymol-dashboard-theme')" in head_html
+    assert "prefers-color-scheme: dark" in head_html
+
+    assert "window.matchMedia('(prefers-color-scheme: dark)')" in html_doc
+    assert "addEventListener('change'" in html_doc
+    apply_theme_match = re.search(r"function applyThemeMode\b.*?\n  \}", html_doc, re.S)
+    assert apply_theme_match is not None
+    assert "refreshVisualizations();" in apply_theme_match.group(0)
+
+
+@pytest.mark.parametrize(
+    "asset_name",
+    ["synthetic_monomer.pdb", "synthetic_complex.cif", "synthetic_nmr_ensemble.pdb", "synthetic_ligand_pocket.pdb"],
+)
+def test_single_pass_dashboard_analyzer_matches_public_apis(asset_name):
+    """Single-pass streaming analyzer must match standalone validator, B-factor, geometry, and snippet APIs."""
+    path = os.path.join(ASSETS_DIR, asset_name)
+    val_sp, b_sp, geom_sp, snippet_sp, trunc_sp = generate_dashboard._analyze_structure_single_pass(path)
+    assert val_sp == validate_structure.validate_structure(path)
+    atoms = generate_dashboard.parse_atoms_from_file(path)
+    assert b_sp == generate_dashboard._summarize_bfactors(atoms)
+    assert geom_sp == generate_dashboard.compute_structural_geometry(atoms)
+    assert snippet_sp == generate_dashboard.read_coordinate_snippet(path)
+    assert trunc_sp is False
 
 
 # --- mmCIF loop termination, B="?", NMR parity, .PDB.GZ, dirs, HETATM chains, icodes ---

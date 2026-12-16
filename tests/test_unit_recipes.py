@@ -5,7 +5,6 @@ All tests execute against 100% synthetic, HCLS-compliant coordinate assets.
 """
 
 import os
-import pytest
 from pymol import util
 
 
@@ -319,7 +318,6 @@ def test_recipe_14_in_silico_mutagenesis(pymol_cmd, synthetic_monomer_path, tmp_
     obj_name = "mutant_model"
     pymol_cmd.load(synthetic_monomer_path, obj_name)
 
-    # Launch mutagenesis wizard
     pymol_cmd.wizard("mutagenesis")
     pymol_cmd.refresh_wizard()
     pymol_cmd.get_wizard().set_mode("ALA")
@@ -327,7 +325,6 @@ def test_recipe_14_in_silico_mutagenesis(pymol_cmd, synthetic_monomer_path, tmp_
     pymol_cmd.get_wizard().apply()
     pymol_cmd.set_wizard(None)
 
-    # Check residue 2 is present
     assert pymol_cmd.count_atoms(f"{obj_name} and chain A and resi 2") > 0
 
     png_path = str(tmp_path / "recipe14.png")

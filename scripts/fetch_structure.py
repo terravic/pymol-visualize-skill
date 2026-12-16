@@ -14,9 +14,9 @@ import tempfile
 import urllib.error
 import urllib.request
 
-try:
+if __package__:
     from .validate_structure import validate_structure
-except ImportError:
+else:
     from validate_structure import validate_structure
 
 PDB_ID_RE = re.compile(r"^[1-9][A-Z0-9]{3}$")
@@ -71,7 +71,7 @@ def _download_and_validate(
         ):
             tmp_path = tmp_file.name
             total_bytes = 0
-            for chunk in iter(lambda: response.read(CHUNK_SIZE), b""):
+            while chunk := response.read(CHUNK_SIZE):
                 total_bytes += len(chunk)
                 if total_bytes > max_bytes:
                     raise RuntimeError(
@@ -84,6 +84,7 @@ def _download_and_validate(
         os.replace(tmp_path, dest_path)
         tmp_path = None
     except urllib.error.HTTPError as exc:
+        # Release underlying HTTP response socket to avoid ResourceWarning.
         try:
             code, reason = exc.code, exc.reason
         finally:
