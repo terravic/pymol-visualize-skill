@@ -10,6 +10,7 @@ import importlib
 import json
 import os
 import re
+import subprocess
 import sys
 from unittest.mock import patch
 
@@ -620,3 +621,78 @@ def test_generate_dashboard_cli_fail_closed_flags_and_metrics(tmp_path, run_cli)
     # Empty --output "" fails closed
     p_out = run_cli([sys.executable, script, "--structure", pdb_path, "--output", ""])
     assert p_out.returncode != 0
+
+
+# --- Single-CA streaming geometry, TimeoutExpired bytes stdout, and blank-chain selections ---
+
+def test_single_pass_analyzer_single_ca_geometry_parity(tmp_path):
+    """Single-pass analyzer must retain the sole CA atom in fallback_coords when <2 CA atoms exist."""
+    single_ca_pdb = tmp_path / "single_ca.pdb"
+    single_ca_pdb.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 80.00           C\n"
+        "ATOM      2  N   ALA A   1       1.000   0.000   0.000  1.00 80.00           N\n"
+        "ATOM      3  C   ALA A   1       5.000   0.000   0.000  1.00 80.00           C\n"
+        "END\n",
+        encoding="utf-8",
+    )
+    val_sp, b_sp, geom_sp, _, _ = generate_dashboard._analyze_structure_single_pass(str(single_ca_pdb))
+    atoms = generate_dashboard.parse_atoms_from_file(str(single_ca_pdb))
+    assert val_sp == validate_structure.validate_structure(str(single_ca_pdb))
+    assert b_sp == generate_dashboard._summarize_bfactors(atoms)
+    assert geom_sp == generate_dashboard.compute_structural_geometry(atoms)
+    assert geom_sp["span"] == 5.0
+    assert geom_sp["contacts"] == 1
+
+
+def test_execute_recipe_timeout_decodes_bytes_stdout_for_json(tmp_path):
+    """subprocess.TimeoutExpired.stdout is bytes even under text=True and must be decoded to str."""
+    timeout_exc = subprocess.TimeoutExpired(
+        cmd=["pymol"],
+        timeout=1,
+        output=b"Loaded 100 atoms\xff\n",
+    )
+    params = {
+        "structure_path": os.path.join(ASSETS_DIR, "synthetic_monomer.pdb"),
+        "output_png": str(tmp_path / "t.png"),
+        "output_pse": str(tmp_path / "t.pse"),
+    }
+    with patch.object(pymol_runner.subprocess, "run", side_effect=timeout_exc):
+        result = pymol_runner.execute_recipe_in_process("secondary_structure", params, timeout=1)
+
+    assert result["success"] is False
+    assert result["exit_code"] == 124
+    assert isinstance(result["stdout"], str)
+    assert "Loaded 100 atoms" in result["stdout"]
+    # Must serialize cleanly under --json without TypeError
+    encoded = json.dumps(result)
+    assert json.loads(encoded)["exit_code"] == 124
+
+
+def test_blank_chain_pdb_multichain_palette_and_ligand_contacts(tmp_path, run_cli):
+    """Valid PDBs with blank chain IDs must not fail with malformed PyMOL selections."""
+    blank_pdb = tmp_path / "blank_chain.pdb"
+    blank_pdb.write_text(
+        "ATOM      1  N   HIS    57       0.000   0.000   0.000  1.00 20.00           N\n"
+        "ATOM      2  CA  HIS    57       1.450   0.000   0.000  1.00 20.00           C\n"
+        "ATOM      3  C   HIS    57       2.000   1.420   0.000  1.00 20.00           C\n"
+        "HETATM    4  C1  LIG   201       0.100  -2.300   1.200  1.00 30.00           C\n"
+        "HETATM    5  O1  LIG   201       0.200  -1.100   1.450  1.00 30.00           O\n"
+        "END\n",
+        encoding="utf-8",
+    )
+    script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
+    for recipe in ("multichain_palette", "protein_ligand_contacts"):
+        out_png = str(tmp_path / f"{recipe}.png")
+        out_pse = str(tmp_path / f"{recipe}.pse")
+        proc = run_cli([
+            sys.executable, script,
+            "--recipe", recipe,
+            "--structure", str(blank_pdb),
+            "--out-png", out_png,
+            "--out-pse", out_pse,
+            "--json",
+        ])
+        assert proc.returncode == 0, f"recipe={recipe}\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+        assert json.loads(proc.stdout)["success"] is True
+        assert os.path.isfile(out_png) and os.path.getsize(out_png) > 0
+        assert os.path.isfile(out_pse) and os.path.getsize(out_pse) > 0

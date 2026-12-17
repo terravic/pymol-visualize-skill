@@ -148,7 +148,7 @@ _STATIC_OBJECT_RECIPES: dict[str, tuple[str, tuple[str, ...]]] = {
             'cmd.show("cartoon", obj_name)',
             "for i, chain_id in enumerate(chains):",
             "    color_choice = palette[i % len(palette)]",
-            '    chain_sel = f"{obj_name} and chain {chain_id}"',
+            '    chain_sel = f"{obj_name} and chain \'{chain_id}\'"',
             "    cmd.color(color_choice, chain_sel)",
             '    residue_count = cmd.count_atoms(f"{chain_sel} and name CA")',
             '    print(f"Chain {chain_id}: {residue_count} amino acid residues, color: {color_choice}")',
@@ -435,7 +435,7 @@ def _emit_protein_ligand_contacts(cfg: dict[str, Any]) -> list[str]:
         '    sys.stderr.write(f"Error: No organic ligand detected in {structure_path}\\n")',
         "    sys.exit(2)",
         "first_lig = ligand_atoms[0]",
-        'lig_sel = f"{obj_name} and chain {first_lig.chain} and resi {first_lig.resi} and resn {first_lig.resn}"',
+        'lig_sel = f"{obj_name} and chain \'{first_lig.chain}\' and resi {first_lig.resi} and resn {first_lig.resn}"',
         # Materialize both spatial within selections once instead of re-evaluating per PyMOL command.
         'pocket_residues = "pocket_residues"',
         'cmd.select(pocket_residues, f"byres (({obj_name} and polymer.protein) within 4.5 of ({lig_sel}))", enable=0)',
@@ -693,10 +693,15 @@ def execute_recipe_in_process(recipe: str, params: dict[str, Any], timeout: int 
                 recipe, proc.returncode, proc.stdout, proc.stderr, params.get("output_png"), params.get("output_pse")
             )
         except subprocess.TimeoutExpired as exc:
+            stdout = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, (bytes, bytearray))
+                else (exc.stdout or "")
+            )
             return _make_result(
                 recipe,
                 124,
-                exc.stdout or "",
+                stdout,
                 f"PyMOL execution timed out after {timeout} seconds.",
                 params.get("output_png"),
                 params.get("output_pse"),

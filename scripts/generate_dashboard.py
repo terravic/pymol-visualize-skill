@@ -475,7 +475,7 @@ class _StreamingAtomStats:
             self.ca_coords.append((rx, ry, rz))
             if self.fallback_coords is not None and len(self.ca_coords) >= 2:
                 self.fallback_coords = None
-        elif self.fallback_coords is not None:
+        if self.fallback_coords is not None:
             self.fallback_coords.append((rx, ry, rz))
 
     def finalize(self) -> tuple[dict, dict]:
