@@ -21,10 +21,20 @@ from typing import Any
 
 if __package__:
     from .fetch_structure import PDB_ID_RE, UNIPROT_ID_RE, fetch_alphafold_db, fetch_rcsb_pdb
-    from .validate_structure import normalize_cwd_relative_path, validate_structure
+    from .validate_structure import (
+        is_coordinate_filename,
+        normalize_cwd_relative_path,
+        validate_structure,
+        write_text_atomic,
+    )
 else:
     from fetch_structure import PDB_ID_RE, UNIPROT_ID_RE, fetch_alphafold_db, fetch_rcsb_pdb
-    from validate_structure import normalize_cwd_relative_path, validate_structure
+    from validate_structure import (
+        is_coordinate_filename,
+        normalize_cwd_relative_path,
+        validate_structure,
+        write_text_atomic,
+    )
 
 logger = logging.getLogger("pymol_runner")
 
@@ -184,6 +194,34 @@ _STATIC_OBJECT_RECIPES: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
+_BOOL_ENV_TRUE = frozenset({"1", "true", "yes", "on"})
+_BOOL_ENV_FALSE = frozenset({"", "0", "false", "no", "off"})
+
+
+def _parse_bool_env(name: str) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return False
+    normalized = raw.strip().lower()
+    if normalized in _BOOL_ENV_TRUE:
+        return True
+    if normalized in _BOOL_ENV_FALSE:
+        return False
+    raise ValueError(
+        f"Invalid boolean value for environment variable {name}: {raw!r}. "
+        "Use 1/true/yes/on or 0/false/no/off."
+    )
+
+
+def _list_batch_coordinate_files(directory: str) -> list[str]:
+    with os.scandir(directory) as it:
+        return sorted(
+            entry.path
+            for entry in it
+            if entry.is_file() and is_coordinate_filename(entry.name)
+        )
+
+
 def _validate_selection_token(value: Any, pattern: re.Pattern, flag_name: str) -> str:
     if not isinstance(value, str) or not pattern.fullmatch(value):
         raise ValueError(f"Invalid {flag_name} selection: {value!r}")
@@ -277,6 +315,14 @@ def _parse_recipe_params(recipe: str, params: dict[str, Any]) -> dict[str, Any]:
     if recipe == "superposition" and (not isinstance(mobile_structure, str) or not mobile_structure.strip()):
         raise ValueError("--mobile-structure is required for the 'superposition' recipe.")
 
+    raw_ligand_resn = params.get("ligand_resn")
+    ligand_resn_explicit = raw_ligand_resn is not None
+    ligand_resn = _validate_selection_token(
+        raw_ligand_resn if ligand_resn_explicit else defaults["ligand_resn"],
+        SINGLE_TOKEN_SEL_RE,
+        "--ligand-resn",
+    )
+
     return {
         "structure_path": str(params.get("structure_path", "")),
         "output_png": str(params.get("output_png", "output.png")),
@@ -284,9 +330,8 @@ def _parse_recipe_params(recipe: str, params: dict[str, Any]) -> dict[str, Any]:
         "active_residues": _validate_selection_token(
             params.get("active_residues", defaults["active_residues"]), RESI_SEL_RE, "--active-residues"
         ),
-        "ligand_resn": _validate_selection_token(
-            params.get("ligand_resn", defaults["ligand_resn"]), SINGLE_TOKEN_SEL_RE, "--ligand-resn"
-        ),
+        "ligand_resn": ligand_resn,
+        "ligand_resn_explicit": ligand_resn_explicit,
         "chain_a": _validate_selection_token(params.get("chain_a", defaults["chain_a"]), CHAIN_SEL_RE, "--chain-a"),
         "resi_a": _validate_selection_token(params.get("resi_a", defaults["resi_a"]), SINGLE_TOKEN_SEL_RE, "--resi-a"),
         "chain_b": _validate_selection_token(params.get("chain_b", defaults["chain_b"]), CHAIN_SEL_RE, "--chain-b"),
@@ -326,19 +371,29 @@ def _emit_highlight_residues(cfg: dict[str, Any]) -> list[str]:
 def _emit_batch_rendering(_cfg: dict[str, Any]) -> list[str]:
     return [
         "import shutil",
-        'valid_exts = {".pdb", ".cif", ".mmcif", ".gz"}',
-        'out_dir = os.path.dirname(output_png) or "."',
+        'coord_exts = {".pdb", ".ent", ".cif", ".mmcif"}',
+        "def _is_coord(fname):",
+        '    low = fname.lower()',
+        '    clean = low[:-3] if low.endswith(".gz") else low',
+        "    return os.path.splitext(clean)[1] in coord_exts",
+        'png_dir = os.path.dirname(output_png) or "."',
+        'pse_dir = os.path.dirname(output_pse) or "."',
         "if os.path.isdir(structure_path):",
         "    with os.scandir(structure_path) as it:",
         "        entries = sorted(",
         "            entry.path for entry in it",
-        "            if entry.is_file() and os.path.splitext(entry.name)[1].lower() in valid_exts",
+        "            if entry.is_file() and _is_coord(entry.name)",
         "        )",
         "else:",
         "    entries = [structure_path]",
         "rendered = 0",
+        "used_stems = set()",
         "for idx, entry_path in enumerate(entries):",
-        "    base_name = os.path.splitext(os.path.basename(entry_path))[0]",
+        "    fname = os.path.basename(entry_path)",
+        '    uncompressed = fname[:-3] if fname.lower().endswith(".gz") else fname',
+        "    stem = os.path.splitext(uncompressed)[0]",
+        '    base_name = f"{stem}_{idx}" if stem in used_stems else stem',
+        "    used_stems.add(base_name)",
         '    obj_name = f"batch_obj_{idx}"',
         "    cmd.load(entry_path, obj_name)",
         "    atom_count = cmd.count_atoms(obj_name)",
@@ -353,8 +408,8 @@ def _emit_batch_rendering(_cfg: dict[str, Any]) -> list[str]:
         '    cmd.bg_color("white")',
         "    cmd.orient(obj_name)",
         "    cmd.zoom(obj_name, buffer=2.0)",
-        '    entry_png = output_png if len(entries) == 1 else os.path.join(out_dir, f"{base_name}.png")',
-        '    entry_pse = output_pse if len(entries) == 1 else os.path.join(out_dir, f"{base_name}.pse")',
+        '    entry_png = output_png if len(entries) == 1 else os.path.join(png_dir, f"{base_name}.png")',
+        '    entry_pse = output_pse if len(entries) == 1 else os.path.join(pse_dir, f"{base_name}.pse")',
         "    cmd.png(entry_png, width=1200, height=900, dpi=150, ray=1)",
         "    cmd.save(entry_pse)",
         "    if rendered == 0 and len(entries) > 1:",
@@ -371,21 +426,26 @@ def _emit_batch_rendering(_cfg: dict[str, Any]) -> list[str]:
 
 
 def _emit_distance_measurement(cfg: dict[str, Any]) -> list[str]:
+    safe_a = re.sub(r"[^0-9A-Za-z_]", "_", cfg["resi_a"])
+    safe_b = re.sub(r"[^0-9A-Za-z_]", "_", cfg["resi_b"])
     return [
         *_emit_load_and_check("dist_target"),
         f"chain_a, resi_a = {cfg['chain_a']!r}, {cfg['resi_a']!r}",
         f"chain_b, resi_b = {cfg['chain_b']!r}, {cfg['resi_b']!r}",
-        'sel_a = f"{obj_name} and chain {chain_a} and resi {resi_a} and name CA"',
-        'sel_b = f"{obj_name} and chain {chain_b} and resi {resi_b} and name CA"',
+        'sel_a = f"{obj_name} and chain \'{chain_a}\' and resi \'{resi_a}\' and name CA"',
+        'sel_b = f"{obj_name} and chain \'{chain_b}\' and resi \'{resi_b}\' and name CA"',
         "if cmd.count_atoms(sel_a) == 0 or cmd.count_atoms(sel_b) == 0:",
         '    sys.stderr.write(f"Error: Target C-alpha atoms not found for {chain_a}:{resi_a} and {chain_b}:{resi_b}\\n")',
         "    sys.exit(2)",
+        # Pin to the primary conformer so altlocs on CA do not trigger multi-atom get_distance errors.
+        'atom_a = f"first ({sel_a})"',
+        'atom_b = f"first ({sel_b})"',
         'cmd.hide("everything", obj_name)',
         'cmd.show("cartoon", obj_name)',
         'cmd.color("gray75", obj_name)',
-        'dist_name = f"dist_{resi_a}_{resi_b}"',
-        "cmd.distance(dist_name, sel_a, sel_b)",
-        "dist_value = cmd.get_distance(sel_a, sel_b)",
+        f"dist_name = {f'dist_{safe_a}_{safe_b}'!r}",
+        "cmd.distance(dist_name, atom_a, atom_b)",
+        "dist_value = cmd.get_distance(atom_a, atom_b)",
         'print(f"Euclidean distance between {chain_a}:{resi_a} and {chain_b}:{resi_b}: {dist_value:.3f} Angstroms")',
         'cmd.set("dash_color", "ruby")',
         'cmd.set("dash_width", 3.0)',
@@ -402,7 +462,7 @@ def _emit_pocket_zoom(cfg: dict[str, Any]) -> list[str]:
         *_emit_load_and_check("complex_view"),
         f"ligand_resn = {cfg['ligand_resn']!r}",
         f"radius_angstrom = {cfg['pocket_radius']!r}",
-        'ligand_sel = f"{obj_name} and resn {ligand_resn} and organic"',
+        'ligand_sel = f"{obj_name} and resn \'{ligand_resn}\' and organic"',
         "if cmd.count_atoms(ligand_sel) == 0:",
         '    sys.stderr.write(f"Error: Ligand {ligand_resn!r} not found in {structure_path}\\n")',
         "    sys.exit(2)",
@@ -423,19 +483,32 @@ def _emit_pocket_zoom(cfg: dict[str, Any]) -> list[str]:
 
 
 def _emit_protein_ligand_contacts(cfg: dict[str, Any]) -> list[str]:
+    if cfg["ligand_resn_explicit"]:
+        ligand_lookup = [
+            f"ligand_resn = {cfg['ligand_resn']!r}",
+            'preferred_sel = f"{obj_name} and resn \'{ligand_resn}\' and organic"',
+            'ligand_atoms = cmd.get_model(f"first ({preferred_sel})").atom',
+            "if not ligand_atoms:",
+            '    sys.stderr.write(f"Error: Ligand {ligand_resn!r} not found in {structure_path}\\n")',
+            "    sys.exit(2)",
+        ]
+    else:
+        ligand_lookup = [
+            f"ligand_resn = {cfg['ligand_resn']!r}",
+            'preferred_sel = f"{obj_name} and resn \'{ligand_resn}\' and organic"',
+            "ligand_atoms = (",
+            '    cmd.get_model(f"first ({preferred_sel})").atom',
+            '    or cmd.get_model(f"first ({obj_name} and organic)").atom',
+            ")",
+            "if not ligand_atoms:",
+            '    sys.stderr.write(f"Error: No organic ligand detected in {structure_path}\\n")',
+            "    sys.exit(2)",
+        ]
     return [
         *_emit_load_and_check("interaction_complex"),
-        f"ligand_resn = {cfg['ligand_resn']!r}",
-        'preferred_sel = f"{obj_name} and resn {ligand_resn} and organic"',
-        "ligand_atoms = (",
-        '    cmd.get_model(f"first ({preferred_sel})").atom',
-        '    or cmd.get_model(f"first ({obj_name} and organic)").atom',
-        ")",
-        "if not ligand_atoms:",
-        '    sys.stderr.write(f"Error: No organic ligand detected in {structure_path}\\n")',
-        "    sys.exit(2)",
+        *ligand_lookup,
         "first_lig = ligand_atoms[0]",
-        'lig_sel = f"{obj_name} and chain \'{first_lig.chain}\' and resi {first_lig.resi} and resn {first_lig.resn}"',
+        'lig_sel = f"{obj_name} and chain \'{first_lig.chain}\' and resi \'{first_lig.resi}\' and resn \'{first_lig.resn}\'"',
         # Materialize both spatial within selections once instead of re-evaluating per PyMOL command.
         'pocket_residues = "pocket_residues"',
         'cmd.select(pocket_residues, f"byres (({obj_name} and polymer.protein) within 4.5 of ({lig_sel}))", enable=0)',
@@ -630,13 +703,7 @@ def generate_pep723_script(recipe: str, params: dict[str, Any], output_script: s
     ])
 
     script_content = "\n".join(code_lines)
-    os.makedirs(os.path.dirname(output_script) or ".", exist_ok=True)
-    with open(output_script, "w", encoding="utf-8") as f:
-        f.write(script_content)
-    try:
-        os.chmod(output_script, 0o755)
-    except OSError:
-        pass
+    write_text_atomic(output_script, script_content, mode=0o755)
     return output_script
 
 
@@ -645,9 +712,10 @@ def _build_script_command(script_path: str) -> list[str]:
     Uses the active Python interpreter when pymol is already importable (fast & offline),
     otherwise delegates to `uv run` honoring UV_OFFLINE.
     """
-    if not os.environ.get("PYMOL_RUNNER_USE_UV") and importlib.util.find_spec("pymol") is not None:
+    use_uv = _parse_bool_env("PYMOL_RUNNER_USE_UV")
+    if not use_uv and importlib.util.find_spec("pymol") is not None:
         return [sys.executable, script_path]
-    if os.environ.get("UV_OFFLINE"):
+    if _parse_bool_env("UV_OFFLINE"):
         return ["uv", "run", "--offline", script_path]
     return ["uv", "run", script_path]
 
@@ -723,6 +791,8 @@ def _preflight_validate(recipe: str, resolved_structure: str, resolved_mobile: s
 
     if recipe == "batch_rendering":
         if os.path.isdir(expanded):
+            if not _list_batch_coordinate_files(expanded):
+                raise ValueError(f"No supported coordinate files found in directory: {expanded}")
             return
         validate_structure(expanded)
         return
@@ -741,15 +811,13 @@ def _write_dashboard(dash_arg: str, structure_path: str, out_png: str, out_pse: 
         from generate_dashboard import build_dashboard_html
 
     dash_path = os.path.expanduser(dash_arg)
-    os.makedirs(os.path.dirname(dash_path) or ".", exist_ok=True)
     html_content = build_dashboard_html(
         structure_path=structure_path,
         png_path=out_png,
         pse_path=out_pse,
         recipe=recipe,
     )
-    with open(dash_path, "w", encoding="utf-8") as f:
-        f.write(html_content)
+    write_text_atomic(dash_path, html_content)
     return dash_path
 
 
@@ -773,7 +841,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--mobile-structure", default=None, help="Second coordinate file for superposition recipe")
     parser.add_argument("--active-residues", default=defaults["active_residues"], help="Active residue numbers (for highlight_residues recipe)")
-    parser.add_argument("--ligand-resn", default=defaults["ligand_resn"], help="Ligand residue name (for pocket recipes)")
+    parser.add_argument(
+        "--ligand-resn",
+        default=None,
+        help="Ligand residue name (defaults to 'LIG' for pocket_zoom; auto-detects first organic ligand for protein_ligand_contacts unless specified)",
+    )
     parser.add_argument("--pocket-radius", type=float, default=defaults["pocket_radius"], help="Binding pocket radius in Angstroms")
     parser.add_argument("--chain-a", default=defaults["chain_a"], help="First chain ID for distance_measurement")
     parser.add_argument("--resi-a", default=defaults["resi_a"], help="First residue number for distance_measurement")
@@ -863,7 +935,19 @@ def main():
 
     if result["success"] and args.dashboard is not None:
         try:
-            dash_path = _write_dashboard(args.dashboard, resolved_structure, out_png, out_pse, args.recipe)
+            dashboard_structure = resolved_structure
+            if os.path.isdir(dashboard_structure):
+                dashboard_structure = None
+                for candidate in _list_batch_coordinate_files(resolved_structure):
+                    try:
+                        validate_structure(candidate)
+                        dashboard_structure = candidate
+                        break
+                    except Exception:
+                        continue
+                if dashboard_structure is None:
+                    raise ValueError(f"No valid coordinate structure found in directory: {resolved_structure}")
+            dash_path = _write_dashboard(args.dashboard, dashboard_structure, out_png, out_pse, args.recipe)
             result["dashboard"] = dash_path
             if not args.json:
                 print(f"Generated Dashboard: {dash_path}")

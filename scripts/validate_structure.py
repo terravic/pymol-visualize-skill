@@ -8,11 +8,13 @@ prior to heavy rendering or visualization workflows.
 """
 
 import argparse
+import contextlib
 import gzip
 import json
 import os
 import stat
 import sys
+import tempfile
 from typing import NamedTuple
 
 
@@ -43,9 +45,40 @@ def normalize_cwd_relative_path(path_str: str, *, basename_if_outside: bool = Fa
     return os.path.basename(expanded) if basename_if_outside else expanded
 
 
+def write_text_atomic(path: str, content: str, *, mode: int | None = None) -> None:
+    """Atomically writes UTF-8 text via a same-directory temp file (Windows-safe)."""
+    parent_dir = os.path.dirname(path) or "."
+    os.makedirs(parent_dir, exist_ok=True)
+    target_mode = mode
+    if target_mode is None:
+        try:
+            target_mode = stat.S_IMODE(os.stat(path).st_mode)
+        except OSError:
+            target_mode = 0o644
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent_dir,
+            prefix=".tmp_",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(content)
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_path, target_mode)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
 def _open_coordinate_file(file_path: str):
     """
-    Opens coordinate file, transparently decompressing gzip if needed.
+    Opens coordinate file, transparently decompressing gzip and stripping UTF-8 BOM if needed.
     """
     expanded_path = os.path.expanduser(file_path)
     try:
@@ -58,8 +91,8 @@ def _open_coordinate_file(file_path: str):
         raise ValueError(f"Coordinate file is empty: {expanded_path}")
 
     if expanded_path.lower().endswith(".gz"):
-        return gzip.open(expanded_path, "rt", encoding="utf-8", errors="replace")
-    return open(expanded_path, "r", encoding="utf-8", errors="replace")
+        return gzip.open(expanded_path, "rt", encoding="utf-8-sig", errors="replace")
+    return open(expanded_path, "r", encoding="utf-8-sig", errors="replace")
 
 
 def _build_validation_result(
@@ -146,6 +179,11 @@ def _format_from_extension(file_path: str) -> str | None:
     if ext in {".pdb", ".ent"}:
         return "PDB"
     return None
+
+
+def is_coordinate_filename(file_path: str) -> bool:
+    """Returns True when file_path has a supported PDB/mmCIF extension (optionally .gz)."""
+    return _format_from_extension(file_path) is not None
 
 
 def _is_cif_file(file_path: str) -> bool:

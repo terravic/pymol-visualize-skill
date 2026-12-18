@@ -16,12 +16,12 @@ if sys.platform.startswith("linux"):
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ASSETS_DIR = os.path.join(ROOT_DIR, "assets")
-PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+PROXY_ENV_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY"})
 
 
 def _clean_env() -> dict:
     """Builds an isolated subprocess environment without ambient proxy leakage."""
-    env = {k: v for k, v in os.environ.items() if k not in PROXY_ENV_KEYS}
+    env = {k: v for k, v in os.environ.items() if k.upper() not in PROXY_ENV_KEYS}
     env["UV_OFFLINE"] = "1"
     if sys.platform.startswith("linux"):
         env.setdefault("PYOPENGL_PLATFORM", "osmesa")

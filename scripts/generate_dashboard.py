@@ -38,6 +38,7 @@ if __package__:
         _resolve_cif_columns,
         normalize_cwd_relative_path,
         validate_structure,
+        write_text_atomic,
     )
 else:
     from validate_structure import (
@@ -54,6 +55,7 @@ else:
         _resolve_cif_columns,
         normalize_cwd_relative_path,
         validate_structure,
+        write_text_atomic,
     )
 
 _NEIGHBOR_OFFSETS = tuple(itertools.product((-1, 0, 1), repeat=3))
@@ -79,13 +81,20 @@ class _DashboardCifColumns(NamedTuple):
 def _safe_json_for_script(obj) -> str:
     """Serializes JSON safely for embedding inside HTML <script> tags."""
     return (
-        json.dumps(obj, separators=(",", ":"))
+        json.dumps(obj, separators=(",", ":"), allow_nan=False)
         .replace("&", "\\u0026")
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
+
+
+def _parse_int_or_default(raw: str, default: int) -> int:
+    try:
+        return int(raw)
+    except ValueError:
+        return default
 
 
 def _to_safe_display_path(path_str: str) -> str:
@@ -150,27 +159,34 @@ def _parse_pdb_atoms(structure_path: str) -> tuple[list, list[tuple[str, int, in
                 model_count += 1
             elif rec == "HELIX":
                 try:
-                    chain_id = line[19:20].strip() or "A"
+                    chain_id = line[19:20].strip() or "_"
                     helices.append((chain_id, int(line[21:25].strip()), int(line[33:37].strip())))
                 except ValueError:
                     pass
             elif rec == "SHEET":
                 try:
-                    chain_id = line[21:22].strip() or "A"
+                    chain_id = line[21:22].strip() or "_"
                     sheets.append((chain_id, int(line[22:26].strip()), int(line[33:37].strip())))
                 except ValueError:
                     pass
             elif (rec == "ATOM" or rec == "HETATM") and model_count <= 1:
                 try:
-                    serial = int(line[6:11].strip() or len(atoms) + 1)
-                    name = line[12:16].strip()
-                    resn = line[17:20].strip()
-                    chain = line[21:22].strip() or "A"
-                    resi = int(line[22:26].strip() or 0)
                     x = float(line[30:38].strip())
                     y = float(line[38:46].strip())
                     z = float(line[46:54].strip())
                     bfactor = float(line[60:66].strip() or 0.0)
+                    if not (
+                        math.isfinite(x)
+                        and math.isfinite(y)
+                        and math.isfinite(z)
+                        and math.isfinite(bfactor)
+                    ):
+                        continue
+                    serial = _parse_int_or_default(line[6:11].strip(), len(atoms) + 1)
+                    name = line[12:16].strip()
+                    resn = line[17:20].strip()
+                    chain = line[21:22].strip() or "_"
+                    resi = _parse_int_or_default(line[22:26].strip(), 0)
                     elem = line[76:78].strip() if len(line) >= 78 else name[:1]
                     atoms.append({
                         "serial": serial,
@@ -226,18 +242,27 @@ def _parse_cif_atoms(structure_path: str) -> list:
                 continue
 
         try:
-            group = _cif_field(tokens, cols.group, "ATOM")
-            serial = int(tokens[cols.atom_id]) if cols.atom_id >= 0 else len(atoms) + 1
-            name = _cif_field(tokens, cols.atom_name, "CA")
-            resn = _cif_field(tokens, cols.comp, "ALA")
-            chain = _cif_field(tokens, cols.asym, "A")
-            resi_str = _cif_field(tokens, cols.seq, "1")
-            resi = int(resi_str) if resi_str.lstrip("-").isdigit() else len(atoms) + 1
             x = float(tokens[cols.x]) if cols.x >= 0 else 0.0
             y = float(tokens[cols.y]) if cols.y >= 0 else 0.0
             z = float(tokens[cols.z]) if cols.z >= 0 else 0.0
             b_raw = _cif_field(tokens, cols.bfactor, "0.0")
             bfactor = 0.0 if b_raw in CIF_MISSING_VALUES else float(b_raw)
+            if not (
+                math.isfinite(x)
+                and math.isfinite(y)
+                and math.isfinite(z)
+                and math.isfinite(bfactor)
+            ):
+                continue
+            group = _cif_field(tokens, cols.group, "ATOM")
+            serial = _parse_int_or_default(tokens[cols.atom_id], len(atoms) + 1) if cols.atom_id >= 0 else len(atoms) + 1
+            name = _cif_field(tokens, cols.atom_name, "CA")
+            resn = _cif_field(tokens, cols.comp, "ALA")
+            chain = _cif_field(tokens, cols.asym, "A")
+            if chain in CIF_MISSING_VALUES:
+                chain = "_"
+            resi_str = _cif_field(tokens, cols.seq, "1")
+            resi = _parse_int_or_default(resi_str, len(atoms) + 1)
             elem = _cif_field(tokens, cols.elem, name[:1])
             atoms.append({
                 "serial": serial,
@@ -608,8 +633,14 @@ def _analyze_structure_single_pass(
                     z = float(tokens[z_idx]) if z_idx >= 0 else 0.0
                     b_raw = _cif_field(tokens, b_idx, "0.0")
                     bfactor = 0.0 if b_raw in CIF_MISSING_VALUES else float(b_raw)
-                    atom_name = _cif_field(tokens, name_idx, "CA")
-                    stats.add(x, y, z, bfactor, atom_name == "CA")
+                    if (
+                        math.isfinite(x)
+                        and math.isfinite(y)
+                        and math.isfinite(z)
+                        and math.isfinite(bfactor)
+                    ):
+                        atom_name = _cif_field(tokens, name_idx, "CA")
+                        stats.add(x, y, z, bfactor, atom_name == "CA")
                 except ValueError:
                     pass
 
@@ -654,8 +685,14 @@ def _analyze_structure_single_pass(
                         y = float(line[38:46].strip())
                         z = float(line[46:54].strip())
                         bfactor = float(line[60:66].strip() or 0.0)
-                        atom_name = line[12:16].strip()
-                        stats.add(x, y, z, bfactor, atom_name == "CA")
+                        if (
+                            math.isfinite(x)
+                            and math.isfinite(y)
+                            and math.isfinite(z)
+                            and math.isfinite(bfactor)
+                        ):
+                            atom_name = line[12:16].strip()
+                            stats.add(x, y, z, bfactor, atom_name == "CA")
                     except ValueError:
                         pass
 
@@ -697,7 +734,7 @@ def get_base64_image(image_path: str) -> str:
     expanded = os.path.expanduser(image_path)
     try:
         with open(expanded, "rb") as f:
-            encoded = base64.b64encode(f.read()).decode("utf-8")
+            raw_bytes = f.read()
     except (FileNotFoundError, IsADirectoryError):
         return ""
     except PermissionError:
@@ -705,6 +742,9 @@ def get_base64_image(image_path: str) -> str:
         if os.path.isdir(expanded):
             return ""
         raise
+    if not raw_bytes:
+        return ""
+    encoded = base64.b64encode(raw_bytes).decode("utf-8")
     return f"data:image/png;base64,{encoded}"
 
 
@@ -1198,7 +1238,30 @@ _DASHBOARD_CSS = """    :root {
       display: flex;
       flex-direction: column;
       gap: 5px;
+      width: 100%;
+      padding: 4px 6px;
+      margin: -4px -6px;
+      background-color: transparent;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      font: inherit;
+      color: inherit;
+      text-align: left;
       cursor: pointer;
+    }
+
+    .plddt-item:hover {
+      background-color: var(--bg-subtle);
+    }
+
+    .plddt-item:focus-visible {
+      outline: 2px solid var(--viz-teal);
+      outline-offset: 1px;
+    }
+
+    .plddt-item[aria-pressed="true"] {
+      background-color: var(--bg-subtle);
+      border-color: var(--viz-teal);
     }
 
     .plddt-row-header {
@@ -1463,27 +1526,33 @@ _DASHBOARD_JS = r"""  const PALETTE = {
         if (seenModel) inFirstModel = false;
         seenModel = true;
       } else if (rec === 'HELIX') {
-        const cId = line.substring(19, 20).trim() || 'A';
+        const cId = line.substring(19, 20).trim() || '_';
         const sR = parseInt(line.substring(21, 25).trim(), 10);
         const eR = parseInt(line.substring(33, 37).trim(), 10);
         if (!isNaN(sR) && !isNaN(eR)) helices.push([cId, sR, eR]);
       } else if (rec === 'SHEET') {
-        const cId = line.substring(21, 22).trim() || 'A';
+        const cId = line.substring(21, 22).trim() || '_';
         const sR = parseInt(line.substring(22, 26).trim(), 10);
         const eR = parseInt(line.substring(33, 37).trim(), 10);
         if (!isNaN(sR) && !isNaN(eR)) sheets.push([cId, sR, eR]);
       } else if ((rec === 'ATOM' || rec === 'HETATM') && inFirstModel) {
-        const serial = parseInt(line.substring(6, 11).trim(), 10) || (atoms.length + 1);
+        const x = parseFloat(line.substring(30, 38).trim());
+        const y = parseFloat(line.substring(38, 46).trim());
+        const z = parseFloat(line.substring(46, 54).trim());
+        const bRaw = line.substring(60, 66).trim();
+        const b = bRaw ? parseFloat(bRaw) : 0;
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || !Number.isFinite(b)) continue;
+        const parsedSerial = parseInt(line.substring(6, 11).trim(), 10);
+        const serial = Number.isNaN(parsedSerial) ? (atoms.length + 1) : parsedSerial;
         const name = line.substring(12, 16).trim();
         const resn = line.substring(17, 20).trim();
-        const chain = line.substring(21, 22).trim() || 'A';
-        const resi = parseInt(line.substring(22, 26).trim(), 10) || 0;
-        const x = parseFloat(line.substring(30, 38).trim()) || 0;
-        const y = parseFloat(line.substring(38, 46).trim()) || 0;
-        const z = parseFloat(line.substring(46, 54).trim()) || 0;
-        const b = parseFloat(line.substring(60, 66).trim()) || 0;
+        const chain = line.substring(21, 22).trim() || '_';
+        const parsedResi = parseInt(line.substring(22, 26).trim(), 10);
+        const resi = Number.isNaN(parsedResi) ? 0 : parsedResi;
+        const icode = line.substring(26, 27).trim();
+        const resLabel = `${resi}${icode}`;
         const elem = line.length >= 78 ? line.substring(76, 78).trim() : name.charAt(0);
-        atoms.push({ serial, group: rec, name, resn, chain, resi, x, y, z, b, elem });
+        atoms.push({ serial, group: rec, name, resn, chain, resi, resLabel, x, y, z, b, elem });
       }
     }
     return { atoms, helices, sheets };
@@ -1532,6 +1601,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
           resn: pick('_atom_site.auth_comp_id', '_atom_site.label_comp_id'),
           chain: pick('_atom_site.auth_asym_id', '_atom_site.label_asym_id'),
           seq: pick('_atom_site.auth_seq_id', '_atom_site.label_seq_id'),
+          icode: pick('_atom_site.pdbx_PDB_ins_code'),
           x: pick('_atom_site.Cartn_x'),
           y: pick('_atom_site.Cartn_y'),
           z: pick('_atom_site.Cartn_z'),
@@ -1546,19 +1616,28 @@ _DASHBOARD_JS = r"""  const PALETTE = {
         else if (modelVal !== firstModel) continue;
       }
 
+      const x = col.x >= 0 ? parseFloat(tokens[col.x]) : 0;
+      const y = col.y >= 0 ? parseFloat(tokens[col.y]) : 0;
+      const z = col.z >= 0 ? parseFloat(tokens[col.z]) : 0;
+      const bRaw = col.b >= 0 ? tokens[col.b] : '';
+      const b = (!bRaw || bRaw === '?' || bRaw === '.') ? 0 : parseFloat(bRaw);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || !Number.isFinite(b)) continue;
+
       const group = col.group >= 0 ? tokens[col.group] : 'ATOM';
-      const serial = (col.id >= 0 ? parseInt(tokens[col.id], 10) : 0) || (atoms.length + 1);
+      const parsedSerial = col.id >= 0 ? parseInt(tokens[col.id], 10) : NaN;
+      const serial = Number.isNaN(parsedSerial) ? (atoms.length + 1) : parsedSerial;
       const name = col.name >= 0 ? tokens[col.name] : 'CA';
       const resn = col.resn >= 0 ? tokens[col.resn] : 'ALA';
-      const chain = col.chain >= 0 ? tokens[col.chain] : 'A';
-      const resi = (col.seq >= 0 ? parseInt(tokens[col.seq], 10) : 0) || 1;
-      const x = (col.x >= 0 ? parseFloat(tokens[col.x]) : 0) || 0;
-      const y = (col.y >= 0 ? parseFloat(tokens[col.y]) : 0) || 0;
-      const z = (col.z >= 0 ? parseFloat(tokens[col.z]) : 0) || 0;
-      const bRaw = col.b >= 0 ? tokens[col.b] : '';
-      const b = (!bRaw || bRaw === '?' || bRaw === '.') ? 0 : (parseFloat(bRaw) || 0);
+      const rawChain = col.chain >= 0 ? tokens[col.chain] : 'A';
+      const chain = (!rawChain || rawChain === '.' || rawChain === '?') ? '_' : rawChain;
+      const seqRaw = col.seq >= 0 ? tokens[col.seq] : '';
+      const parsedResi = parseInt(seqRaw, 10);
+      const resi = Number.isNaN(parsedResi) ? (atoms.length + 1) : parsedResi;
+      const rawIcode = col.icode >= 0 ? tokens[col.icode] : '';
+      const icode = (rawIcode && rawIcode !== '.' && rawIcode !== '?') ? rawIcode : '';
+      const resLabel = `${Number.isNaN(parsedResi) ? (seqRaw && seqRaw !== '.' && seqRaw !== '?' ? seqRaw : resi) : resi}${icode}`;
       const elem = col.elem >= 0 ? tokens[col.elem] : name.charAt(0);
-      atoms.push({ serial, group, name, resn, chain, resi, x, y, z, b, elem });
+      atoms.push({ serial, group, name, resn, chain, resi, resLabel, x, y, z, b, elem });
     }
     return atoms;
   }
@@ -1687,13 +1766,15 @@ _DASHBOARD_JS = r"""  const PALETTE = {
   function buildResidueSummaries(atoms) {
     const map = new Map();
     for (const a of atoms) {
-      const key = `${a.chain}:${a.resi}`;
+      const label = a.resLabel ?? String(a.resi);
+      const key = `${a.chain}:${label}`;
       let entry = map.get(key);
       if (!entry) {
         entry = {
           key,
           chain: a.chain,
           resi: a.resi,
+          resLabel: label,
           resn: a.resn,
           ss: a.ss,
           group: a.group,
@@ -1757,7 +1838,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
         const dx = a1.x - a2.x, dy = a1.y - a2.y, dz = a1.z - a2.z;
         const d2 = dx * dx + dy * dy + dz * dz;
         if (d2 <= minBondSq) continue;
-        const sameRes = a1.chain === a2.chain && a1.resi === a2.resi;
+        const sameRes = a1.chain === a2.chain && (a1.resLabel ?? String(a1.resi)) === (a2.resLabel ?? String(a2.resi));
         if (d2 < stdBondSq || (sameRes && d2 < sameResBondSq)) {
           bonds.push([i, j]);
         }
@@ -2034,6 +2115,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
       this.atoms = ds.atoms || [];
       this.residues = ds.residues || [];
       this.hoveredItem = null;
+      this.projectedItems = [];
       this.computeBounds();
       this.onDataLoaded(ds);
       this.resize();
@@ -2167,7 +2249,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
         this.hoveredItem = closest;
         if (this.hud) {
           this.hud.textContent = closest
-            ? `${this.hoverPrefix} · ${closest.atom.resn} ${closest.atom.chain}${closest.atom.resi} (${closest.atom.name}) · B: ${closest.atom.b} Å² · Class: ${closest.atom.ss}`
+            ? `${this.hoverPrefix} · ${closest.atom.resn} ${closest.atom.chain}${closest.atom.resLabel ?? closest.atom.resi} (${closest.atom.name}) · B: ${closest.atom.b} Å² · Class: ${closest.atom.ss}`
             : this.defaultHudText;
         }
         this.render();
@@ -2267,7 +2349,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
         const proj = this.projectPoint(atom, cosX, sinX, cosY, sinY, s);
         return {
           atom,
-          resKey: `${atom.chain}:${atom.resi}`,
+          resKey: `${atom.chain}:${atom.resLabel ?? atom.resi}`,
           px: proj.px,
           py: proj.py,
           pz: proj.pz,
@@ -2370,7 +2452,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
         if (currentStyle !== 'stick' && (projected.length <= 30 || isSelected || isHovered)) {
           ctx.font = '500 10px "IBM Plex Mono", monospace';
           ctx.fillStyle = theme.textPrimary;
-          ctx.fillText(`${node.atom.resn}${node.atom.resi}`, node.px + radius + 4, node.py + 3);
+          ctx.fillText(`${node.atom.resn}${node.atom.resLabel ?? node.atom.resi}`, node.px + radius + 4, node.py + 3);
         }
       }
 
@@ -2420,7 +2502,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
         const proj = this.projectPoint(a, cosX, sinX, cosY, sinY, s);
         return {
           atom: a,
-          resKey: `${a.chain}:${a.resi}`,
+          resKey: `${a.chain}:${a.resLabel ?? a.resi}`,
           px: proj.px,
           py: proj.py,
           pz: proj.pz,
@@ -2561,7 +2643,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
         if ((isCA && (this.residues.length <= 24 || isSelected || isHovered)) || (isHetero && p.atom.name === 'C1')) {
           ctx.font = '600 10px "IBM Plex Mono", monospace';
           ctx.fillStyle = theme.textPrimary;
-          ctx.fillText(`${p.atom.resn}${p.atom.resi}`, p.px + r + 4, p.py + 3);
+          ctx.fillText(`${p.atom.resn}${p.atom.resLabel ?? p.atom.resi}`, p.px + r + 4, p.py + 3);
         }
       }
 
@@ -2617,7 +2699,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
         return {
           atom,
           idx,
-          resKey: `${atom.chain}:${atom.resi}`,
+          resKey: `${atom.chain}:${atom.resLabel ?? atom.resi}`,
           px: proj.px,
           py: proj.py,
           pz: proj.pz,
@@ -2780,7 +2862,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
         if ((isCA && (this.residues.length <= 26 || isSelected || isHovered)) || (isHetero && node.atom.name === 'C1')) {
           ctx.font = '500 10px "IBM Plex Mono", monospace';
           ctx.fillStyle = theme.textPrimary;
-          ctx.fillText(`${node.atom.resn}${node.atom.resi}`, node.px + atomR + 4, node.py + 3);
+          ctx.fillText(`${node.atom.resn}${node.atom.resLabel ?? node.atom.resi}`, node.px + atomR + 4, node.py + 3);
         }
       }
 
@@ -2807,8 +2889,8 @@ _DASHBOARD_JS = r"""  const PALETTE = {
     if (!canvas) return;
     const rect = canvas.parentElement.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
-    const w = (rect.width || 620) - 32;
-    const h = (rect.height || 270) - 24;
+    const w = Math.max(120, (rect.width || 620) - 32);
+    const h = Math.max(120, (rect.height || 270) - 24);
     canvas.width = w * dpr;
     canvas.height = h * dpr;
     const ctx = canvas.getContext('2d');
@@ -2868,7 +2950,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
       if (idx % step === 0) {
         ctx.fillStyle = theme.textSecondary;
         ctx.textAlign = 'center';
-        ctx.fillText(`${r.resi}`, x + barW / 2, padT + plotH + 16);
+        ctx.fillText(`${r.resLabel ?? r.resi}`, x + barW / 2, padT + plotH + 16);
       }
     }
 
@@ -2901,8 +2983,8 @@ _DASHBOARD_JS = r"""  const PALETTE = {
     if (!canvas) return;
     const rect = canvas.parentElement.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
-    const w = (rect.width || 440) - 32;
-    const h = (rect.height || 270) - 24;
+    const w = Math.max(120, (rect.width || 440) - 32);
+    const h = Math.max(120, (rect.height || 270) - 24);
     canvas.width = w * dpr;
     canvas.height = h * dpr;
     const ctx = canvas.getContext('2d');
@@ -2916,7 +2998,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
     }
 
     const theme = getThemeColors();
-    const size = Math.min(w - 48, h - 24);
+    const size = Math.max(40, Math.min(w - 48, h - 24));
     const offsetX = Math.floor((w - size) / 2);
     const offsetY = 6;
     const cellS = size / n;
@@ -2997,7 +3079,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
       if (!query) return true;
       return (
         r.resn.toLowerCase().includes(query) ||
-        String(r.resi).includes(query) ||
+        String(r.resLabel ?? r.resi).toLowerCase().includes(query) ||
         r.chain.toLowerCase().includes(query) ||
         r.ss.toLowerCase().includes(query)
       );
@@ -3020,7 +3102,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
       tr.dataset.resKey = r.key;
       tr.className = 'interactive-row' + (selectedResidueKey === r.key ? ' selected-row' : '');
 
-      tr.appendChild(makeCell(`${r.resn} ${r.resi}`));
+      tr.appendChild(makeCell(`${r.resn} ${r.resLabel ?? r.resi}`));
       tr.appendChild(makeCell(String(r.chain)));
       tr.appendChild(makeCell(String(r.ss)));
       tr.appendChild(makeCell(String(r.atoms.length), 'text-right'));
@@ -3085,8 +3167,15 @@ _DASHBOARD_JS = r"""  const PALETTE = {
     syncSelectedTableRow();
   }
 
+  function syncConfidenceFilterButtons() {
+    document.querySelectorAll('.plddt-item[data-tier]').forEach(btn => {
+      btn.setAttribute('aria-pressed', btn.dataset.tier === confidenceFilterTier ? 'true' : 'false');
+    });
+  }
+
   function filterByConfidence(tier) {
     confidenceFilterTier = confidenceFilterTier === tier ? null : tier;
+    syncConfidenceFilterButtons();
     const ds = SESSION_DATASETS[activeDatasetKey];
     if (ds && ds.residues) populateResidueTable(ds.residues);
   }
@@ -3094,6 +3183,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
   function clearResidueFilter() {
     document.getElementById('residueFilterInput').value = '';
     confidenceFilterTier = null;
+    syncConfidenceFilterButtons();
     const hadSelection = selectedResidueKey !== null;
     selectedResidueKey = null;
     document.getElementById('selectedResidueBadge').textContent = 'All Residues';
@@ -3295,12 +3385,15 @@ _DASHBOARD_JS = r"""  const PALETTE = {
     if (tab === 'raytrace') {
       const staticImg = document.getElementById('raytraceStaticImg');
       const rayCanvas = document.getElementById('raytrace-canvas');
+      const rayHud = document.getElementById('raytraceHud');
       if (staticImg && staticImg.getAttribute('src')) {
         staticImg.style.display = 'block';
         if (rayCanvas) rayCanvas.style.display = 'none';
+        if (rayHud) rayHud.style.display = 'none';
         if (subtitleEl) subtitleEl.textContent = 'PyMOL high-resolution ray-traced render (embedded PNG)';
         return;
       }
+      if (rayHud) rayHud.style.display = '';
     }
 
     if (subtitleEl) subtitleEl.textContent = cfg.subtitle;
@@ -3410,16 +3503,42 @@ _DASHBOARD_JS = r"""  const PALETTE = {
     URL.revokeObjectURL(url);
   }
 
+  function shellQuotePosix(arg) {
+    const str = String(arg);
+    if (/^[A-Za-z0-9_./:-]+$/.test(str)) return str;
+    return `'${str.replace(/'/g, "'\\''")}'`;
+  }
+
   function copyPyMolScript() {
     const ds = SESSION_DATASETS[activeDatasetKey];
     if (!ds) return;
-    const cmd = `uv run scripts/pymol_runner.py --recipe ${ds.recipe} --structure ${ds.path}`;
+    const cmd = `uv run scripts/pymol_runner.py --recipe ${shellQuotePosix(ds.recipe)} --structure ${shellQuotePosix(ds.path)}`;
     const btn = document.getElementById('copyCmdBtn');
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(cmd).then(() => {
-        btn.textContent = 'Command Copied';
-        setTimeout(() => { btn.textContent = 'Copy CLI Command'; }, 1800);
-      });
+    const showStatus = (label) => {
+      if (!btn) return;
+      btn.textContent = label;
+      setTimeout(() => { btn.textContent = 'Copy CLI Command'; }, 1800);
+    };
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = cmd;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        showStatus(ok ? 'Command Copied' : 'Copy Unavailable');
+      } catch (_err) {
+        showStatus('Copy Unavailable');
+      }
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(cmd).then(() => showStatus('Command Copied')).catch(fallbackCopy);
+    } else {
+      fallbackCopy();
     }
   }
 
@@ -3441,7 +3560,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
       const r = getProfileResidue(e.clientX);
       if (r) {
         profileReadout.textContent =
-          `${r.resn} ${r.chain}${r.resi} (${r.ss}) · Mean B: ${r.meanB} Å² · Spatial Contacts (<8Å): ${r.contacts}`;
+          `${r.resn} ${r.chain}${r.resLabel ?? r.resi} (${r.ss}) · Mean B: ${r.meanB} Å² · Spatial Contacts (<8Å): ${r.contacts}`;
       }
     });
     profileCanvas.addEventListener('click', (e) => {
@@ -3464,7 +3583,7 @@ _DASHBOARD_JS = r"""  const PALETTE = {
         const r2 = residues[j];
         const dist = Math.hypot(r1.x - r2.x, r1.y - r2.y, r1.z - r2.z);
         matrixReadout.textContent =
-          `${r1.resn}${r1.resi} (${r1.chain}) ↔ ${r2.resn}${r2.resi} (${r2.chain}) : ${dist.toFixed(2)} Å`;
+          `${r1.resn}${r1.resLabel ?? r1.resi} (${r1.chain}) ↔ ${r2.resn}${r2.resLabel ?? r2.resi} (${r2.chain}) : ${dist.toFixed(2)} Å`;
       }
     });
 
@@ -3480,6 +3599,9 @@ _DASHBOARD_JS = r"""  const PALETTE = {
       activeDatasetKey = e.target.value;
       selectedResidueKey = null;
       confidenceFilterTier = null;
+      document.getElementById('selectedResidueBadge').textContent = 'All Residues';
+      document.getElementById('residueFilterInput').value = '';
+      syncConfidenceFilterButtons();
       renderActiveDataset();
     });
     document.getElementById('residueFilterInput').addEventListener('input', () => {
@@ -3757,7 +3879,7 @@ def build_dashboard_html(
 
       <div class="cell-section">
         <div class="plddt-list">
-          <div class="plddt-item" onclick="filterByConfidence('vh')" title="Filter Very High Confidence Residues">
+          <button type="button" class="plddt-item" data-tier="vh" aria-pressed="false" onclick="filterByConfidence('vh')" title="Filter Very High Confidence Residues">
             <div class="plddt-row-header">
               <span class="plddt-tier-name"><span class="tier-dot" style="background-color: var(--viz-emerald);"></span>Very High (&ge; 90)</span>
               <span class="plddt-tier-stats" id="plddtStatVh">{b_dist['very_high_pct']}% ({b_dist['very_high']} atoms)</span>
@@ -3765,9 +3887,9 @@ def build_dashboard_html(
             <div class="plddt-track">
               <div class="plddt-fill" id="plddtBarVh" style="background-color: var(--viz-emerald); width: {b_dist['very_high_pct']}%;"></div>
             </div>
-          </div>
+          </button>
 
-          <div class="plddt-item" onclick="filterByConfidence('conf')" title="Filter Confident Residues">
+          <button type="button" class="plddt-item" data-tier="conf" aria-pressed="false" onclick="filterByConfidence('conf')" title="Filter Confident Residues">
             <div class="plddt-row-header">
               <span class="plddt-tier-name"><span class="tier-dot" style="background-color: var(--viz-teal);"></span>Confident (70 – 90)</span>
               <span class="plddt-tier-stats" id="plddtStatConf">{b_dist['confident_pct']}% ({b_dist['confident']} atoms)</span>
@@ -3775,9 +3897,9 @@ def build_dashboard_html(
             <div class="plddt-track">
               <div class="plddt-fill" id="plddtBarConf" style="background-color: var(--viz-teal); width: {b_dist['confident_pct']}%;"></div>
             </div>
-          </div>
+          </button>
 
-          <div class="plddt-item" onclick="filterByConfidence('low')" title="Filter Low Confidence Residues">
+          <button type="button" class="plddt-item" data-tier="low" aria-pressed="false" onclick="filterByConfidence('low')" title="Filter Low Confidence Residues">
             <div class="plddt-row-header">
               <span class="plddt-tier-name"><span class="tier-dot" style="background-color: var(--viz-amber);"></span>Low (50 – 70)</span>
               <span class="plddt-tier-stats" id="plddtStatLow">{b_dist['low_pct']}% ({b_dist['low']} atoms)</span>
@@ -3785,9 +3907,9 @@ def build_dashboard_html(
             <div class="plddt-track">
               <div class="plddt-fill" id="plddtBarLow" style="background-color: var(--viz-amber); width: {b_dist['low_pct']}%;"></div>
             </div>
-          </div>
+          </button>
 
-          <div class="plddt-item" onclick="filterByConfidence('vl')" title="Filter Critical Low-Confidence Anomalies">
+          <button type="button" class="plddt-item" data-tier="vl" aria-pressed="false" onclick="filterByConfidence('vl')" title="Filter Critical Low-Confidence Anomalies">
             <div class="plddt-row-header">
               <span class="plddt-tier-name"><span class="tier-dot" style="background-color: var(--viz-rose);"></span>Critical Anomaly (&lt; 50)</span>
               <span class="plddt-tier-stats" id="plddtStatVl">{b_dist['very_low_pct']}% ({b_dist['very_low']} atoms)</span>
@@ -3795,7 +3917,7 @@ def build_dashboard_html(
             <div class="plddt-track">
               <div class="plddt-fill" id="plddtBarVl" style="background-color: var(--viz-rose); width: {b_dist['very_low_pct']}%;"></div>
             </div>
-          </div>
+          </button>
         </div>
       </div>
 
@@ -3966,7 +4088,7 @@ def main():
         extra_metrics = None
         if args.metrics is not None:
             metrics_path = _require_existing_file(args.metrics, "--metrics")
-            with open(metrics_path, "r", encoding="utf-8") as f:
+            with open(metrics_path, "r", encoding="utf-8-sig") as f:
                 extra_metrics = json.load(f)
             if not isinstance(extra_metrics, dict):
                 raise ValueError("--metrics JSON must be an object.")
@@ -3982,9 +4104,7 @@ def main():
             extra_metrics=extra_metrics,
         )
 
-        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(html_content)
+        write_text_atomic(out_path, html_content)
 
         print(f"Dashboard successfully generated at: {out_path}")
         sys.exit(0)

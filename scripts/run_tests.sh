@@ -7,7 +7,9 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 cd "${ROOT_DIR}"
 
-export PYOPENGL_PLATFORM=osmesa
+if [[ "$(uname -s)" == "Linux" ]]; then
+  export PYOPENGL_PLATFORM="${PYOPENGL_PLATFORM:-osmesa}"
+fi
 
 echo "Running pymol-visualize skill test suite..."
 uv run --python 3.12 --with pytest --with pymol-open-source-whl pytest -v "$@"

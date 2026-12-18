@@ -343,7 +343,9 @@ def test_pymol_runner_json_error_exits_nonzero_and_dashboard_json_is_pure(tmp_pa
 # --- Stored XSS / </script> breakout escaping & OSS hygiene ---
 
 def test_dashboard_escapes_script_breakout_and_xss_filenames(tmp_path):
-    evil_pdb = tmp_path / "xss'test<img src=x>.pdb"
+    # Windows forbids '<' and '>' in filenames; test them in filename on POSIX and in pse_path/recipe everywhere.
+    fname = "xss'test.pdb" if os.name == "nt" else "xss'test<img src=x>.pdb"
+    evil_pdb = tmp_path / fname
     evil_pdb.write_text(
         "TITLE     </script><script>alert(1)</script>\n"
         "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 85.00           C\n"
@@ -353,11 +355,12 @@ def test_dashboard_escapes_script_breakout_and_xss_filenames(tmp_path):
     html_out = generate_dashboard.build_dashboard_html(
         structure_path=str(evil_pdb),
         png_path="",
-        pse_path="",
-        recipe="secondary_structure",
+        pse_path="evil<img src=x>.pse",
+        recipe="secondary_structure<img src=y>",
     )
     assert "</script><script>alert(1)</script>" not in html_out
     assert "<img src=x>" not in html_out
+    assert "<img src=y>" not in html_out
     assert "tr.innerHTML" not in html_out
     assert "synthetic_ligand_pocket.pdb" not in html_out
     assert "structural_inspection" not in html_out
@@ -696,3 +699,233 @@ def test_blank_chain_pdb_multichain_palette_and_ligand_contacts(tmp_path, run_cl
         assert json.loads(proc.stdout)["success"] is True
         assert os.path.isfile(out_png) and os.path.getsize(out_png) > 0
         assert os.path.isfile(out_pse) and os.path.getsize(out_pse) > 0
+
+
+# --- P1/P2 regressions: BOM, explicit override fail-closed, bool env, batch, altloc, NaN/hybrid-36 ---
+
+def test_utf8_bom_handling_for_pdb_cif_gz_and_metrics(tmp_path, write_gzip_copy, run_cli):
+    """UTF-8 BOM must not corrupt line-1 PDB records, mmCIF headers, or --metrics JSON."""
+    bom_pdb = tmp_path / "bom.pdb"
+    bom_pdb.write_bytes(
+        "\ufeffATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 80.00           C\n"
+        "END\n".encode("utf-8")
+    )
+    val_pdb = validate_structure.validate_structure(str(bom_pdb))
+    assert val_pdb["total_atoms"] == 1
+
+    bom_gz = tmp_path / "bom.pdb.gz"
+    write_gzip_copy(str(bom_pdb), bom_gz)
+    assert validate_structure.validate_structure(str(bom_gz))["total_atoms"] == 1
+
+    bom_cif = tmp_path / "bom.cif"
+    bom_cif.write_bytes(
+        (
+            "\ufeffloop_\n"
+            "_atom_site.group_PDB\n"
+            "_atom_site.id\n"
+            "_atom_site.label_atom_id\n"
+            "_atom_site.label_comp_id\n"
+            "_atom_site.label_asym_id\n"
+            "_atom_site.label_seq_id\n"
+            "_atom_site.Cartn_x\n"
+            "_atom_site.Cartn_y\n"
+            "_atom_site.Cartn_z\n"
+            "_atom_site.B_iso_or_equiv\n"
+            "ATOM 1 CA ALA A 1 1.0 2.0 3.0 80.0\n"
+        ).encode("utf-8")
+    )
+    assert validate_structure.validate_structure(str(bom_cif))["total_atoms"] == 1
+
+    bom_metrics = tmp_path / "metrics_bom.json"
+    bom_metrics.write_bytes('\ufeff{"rmsd": 1.25}'.encode("utf-8"))
+    out_html = str(tmp_path / "bom_dash.html")
+    proc = run_cli([
+        sys.executable, os.path.join(SCRIPTS_DIR, "generate_dashboard.py"),
+        "--structure", str(bom_pdb),
+        "--metrics", str(bom_metrics),
+        "--output", out_html,
+    ])
+    assert proc.returncode == 0, proc.stderr
+    assert "1.250" in (tmp_path / "bom_dash.html").read_text(encoding="utf-8")
+
+
+def test_protein_ligand_contacts_explicit_override_fails_closed_and_omitted_autodetects(tmp_path, run_cli):
+    """Explicit --ligand-resn must fail closed when absent; omitted flag auto-detects organic ligand."""
+    script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
+    pocket_pdb = os.path.join(ASSETS_DIR, "synthetic_ligand_pocket.pdb")
+
+    # Explicit missing ligand must NOT silently fall back to LIG
+    proc_bad = run_cli([
+        sys.executable, script,
+        "--recipe", "protein_ligand_contacts",
+        "--structure", pocket_pdb,
+        "--ligand-resn", "MISSING",
+        "--out-png", str(tmp_path / "miss.png"),
+        "--out-pse", str(tmp_path / "miss.pse"),
+        "--json",
+    ])
+    assert proc_bad.returncode != 0
+    payload = json.loads(proc_bad.stdout)
+    assert payload["success"] is False
+    assert "MISSING" in payload["stderr"]
+
+    # Non-LIG organic ligand auto-detects when --ligand-resn is omitted
+    atp_pdb = tmp_path / "atp_pocket.pdb"
+    with open(pocket_pdb, encoding="utf-8") as f:
+        atp_pdb.write_text(f.read().replace(" LIG ", " ATP "), encoding="utf-8")
+    out_png = str(tmp_path / "atp.png")
+    out_pse = str(tmp_path / "atp.pse")
+    proc_ok = run_cli([
+        sys.executable, script,
+        "--recipe", "protein_ligand_contacts",
+        "--structure", str(atp_pdb),
+        "--out-png", out_png,
+        "--out-pse", out_pse,
+        "--json",
+    ])
+    assert proc_ok.returncode == 0, f"STDOUT: {proc_ok.stdout}\nSTDERR: {proc_ok.stderr}"
+    assert json.loads(proc_ok.stdout)["success"] is True
+
+
+def test_build_script_command_boolean_env_parsing(monkeypatch):
+    """Falsy strings like '0'/'false' must not act as truthy; invalid explicit values fail closed."""
+    monkeypatch.setenv("PYMOL_RUNNER_USE_UV", "0")
+    monkeypatch.delenv("UV_OFFLINE", raising=False)
+    with patch.object(pymol_runner.importlib.util, "find_spec", return_value=object()):
+        assert pymol_runner._build_script_command("x.py") == [sys.executable, "x.py"]
+
+    monkeypatch.setenv("PYMOL_RUNNER_USE_UV", "true")
+    monkeypatch.setenv("UV_OFFLINE", "false")
+    assert pymol_runner._build_script_command("x.py") == ["uv", "run", "x.py"]
+
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    assert pymol_runner._build_script_command("x.py") == ["uv", "run", "--offline", "x.py"]
+
+    monkeypatch.setenv("PYMOL_RUNNER_USE_UV", "maybe")
+    with pytest.raises(ValueError, match="PYMOL_RUNNER_USE_UV"):
+        pymol_runner._build_script_command("x.py")
+
+
+def test_batch_rendering_directory_parity_and_dashboard(tmp_path, write_gzip_copy, run_cli):
+    """batch_rendering ignores non-coordinate .gz, separates PNG/PSE dirs, disambiguates stems, and supports --dashboard."""
+    script = os.path.join(SCRIPTS_DIR, "pymol_runner.py")
+
+    # Empty directory fails closed at preflight
+    empty_dir = tmp_path / "empty_batch"
+    empty_dir.mkdir()
+    (empty_dir / "notes.txt.gz").write_bytes(b"not a structure")
+    proc_empty = run_cli([
+        sys.executable, script,
+        "--recipe", "batch_rendering",
+        "--structure", str(empty_dir),
+        "--out-png", str(tmp_path / "e.png"),
+        "--out-pse", str(tmp_path / "e.pse"),
+        "--json",
+    ])
+    assert proc_empty.returncode != 0
+    assert "No supported coordinate files" in json.loads(proc_empty.stdout)["stderr"]
+
+    # Directory with colliding stems (.pdb + .cif) + non-coord .txt.gz + separate png/pse dirs + --dashboard
+    batch_dir = tmp_path / "batch_in"
+    batch_dir.mkdir()
+    monomer_src = os.path.join(ASSETS_DIR, "synthetic_monomer.pdb")
+    cif_src = os.path.join(ASSETS_DIR, "synthetic_complex.cif")
+    with open(monomer_src, encoding="utf-8") as f:
+        (batch_dir / "dup.pdb").write_text(f.read(), encoding="utf-8")
+    with open(cif_src, encoding="utf-8") as f:
+        (batch_dir / "dup.cif").write_text(f.read(), encoding="utf-8")
+    write_gzip_copy(monomer_src, batch_dir / "notes.txt.gz")
+
+    png_dir = tmp_path / "png_out"
+    pse_dir = tmp_path / "pse_out"
+    dash_path = tmp_path / "batch_dash.html"
+    proc = run_cli([
+        sys.executable, script,
+        "--recipe", "batch_rendering",
+        "--structure", str(batch_dir),
+        "--out-png", str(png_dir / "summary.png"),
+        "--out-pse", str(pse_dir / "summary.pse"),
+        "--dashboard", str(dash_path),
+        "--json",
+    ])
+    assert proc.returncode == 0, f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["success"] is True
+    assert (png_dir / "summary.png").is_file()
+    assert (pse_dir / "summary.pse").is_file()
+    # Both colliding stems rendered into their respective output dirs
+    assert len(list(png_dir.glob("dup*.png"))) == 2
+    assert len(list(pse_dir.glob("dup*.pse"))) == 2
+    assert dash_path.is_file()
+
+
+def test_distance_measurement_handles_altloc_and_negative_resi(tmp_path, run_cli):
+    """distance_measurement must not crash when CA has alternate conformations or negative residue IDs."""
+    alt_pdb = tmp_path / "altloc.pdb"
+    alt_pdb.write_text(
+        "ATOM      1  CA AALA A  -1       0.000   0.000   0.000  0.50 20.00           C\n"
+        "ATOM      2  CA BALA A  -1       0.500   0.000   0.000  0.50 20.00           C\n"
+        "ATOM      3  CA  GLY A  10      10.000   0.000   0.000  1.00 20.00           C\n"
+        "END\n",
+        encoding="utf-8",
+    )
+    out_png = str(tmp_path / "dist.png")
+    out_pse = str(tmp_path / "dist.pse")
+    proc = run_cli([
+        sys.executable, os.path.join(SCRIPTS_DIR, "pymol_runner.py"),
+        "--recipe", "distance_measurement",
+        "--structure", str(alt_pdb),
+        "--chain-a", "A", "--resi-a", "-1",
+        "--chain-b", "A", "--resi-b", "10",
+        "--out-png", out_png,
+        "--out-pse", out_pse,
+        "--json",
+    ])
+    assert proc.returncode == 0, f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["success"] is True
+    assert "10.000 Angstroms" in payload["stdout"]
+
+
+def test_dashboard_nonfinite_coords_hybrid36_parity_empty_png_and_a11y(tmp_path):
+    """Non-finite coords/B-factors are skipped safely, hybrid-36 serials maintain parity, and empty PNG returns ''."""
+    edge_pdb = tmp_path / "edge_hybrid_nan.pdb"
+    edge_pdb.write_text(
+        "ATOM  A0000  CA  ALA    1       0.000   0.000   0.000  1.00 80.00           C\n"
+        "ATOM  A0001  CA  GLY    2       4.000   0.000   0.000  1.00 90.00           C\n"
+        "ATOM  A0002  CA  VAL    3       NaN     0.000   0.000  1.00 70.00           C\n"
+        "ATOM  A0003  CA  LEU    4       8.000   0.000   0.000  1.00   Inf           C\n"
+        "END\n",
+        encoding="utf-8",
+    )
+    val_sp, b_sp, geom_sp, _, _ = generate_dashboard._analyze_structure_single_pass(str(edge_pdb))
+    atoms = generate_dashboard.parse_atoms_from_file(str(edge_pdb))
+    assert len(atoms) == 2
+    assert atoms[0]["chain"] == "_"
+    assert b_sp == generate_dashboard._summarize_bfactors(atoms)
+    assert geom_sp == generate_dashboard.compute_structural_geometry(atoms)
+
+    empty_png = tmp_path / "empty.png"
+    empty_png.write_bytes(b"")
+    assert generate_dashboard.get_base64_image(str(empty_png)) == ""
+
+    html_doc = generate_dashboard.build_dashboard_html(
+        structure_path=str(edge_pdb),
+        png_path=str(empty_png),
+        pse_path="",
+        recipe="secondary_structure",
+    )
+    # Embedded JSON must be strictly valid JSON (no NaN/Infinity tokens)
+    ds_match = re.search(
+        r'<script type="application/json" id="session-datasets">(.*?)</script>',
+        html_doc,
+        re.S,
+    )
+    assert ds_match is not None
+    json.loads(ds_match.group(1))
+    assert 'id="raytraceStaticImg"' not in html_doc
+    # Confidence filter items must be accessible <button> elements with aria-pressed
+    assert '<button type="button" class="plddt-item" data-tier="vh" aria-pressed="false"' in html_doc
+    # NaN in _safe_json_for_script must fail closed
+    with pytest.raises(ValueError):
+        generate_dashboard._safe_json_for_script({"bad": float("nan")})
